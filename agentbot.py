@@ -16,8 +16,10 @@ import threading
 import time
 import tomllib
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from hashlib import sha256
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.error import HTTPError
@@ -34,6 +36,27 @@ REPLY_MARKER = "<!-- agentbot:"
 TOKEN_VALUE = re.compile(r"[A-Za-z0-9_-]+")
 GH_TOKEN_TTL_SECONDS = 60
 GITHUB_TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 24 * 60 * 60
+TIMEOUT_RESULT = "**Timed out.** The request reached its execution deadline."
+WAIT_TIMEOUT_RESULT = TIMEOUT_RESULT + " A separately submitted job may still be running."
+REPLY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["complete", "wait"]},
+        "message": {"type": "string"},
+        "wait_seconds": {"type": "integer"},
+        "checkpoint": {"type": "string"},
+    },
+    "required": ["action", "message", "wait_seconds", "checkpoint"],
+    "additionalProperties": False,
+}
+
+
+@dataclass(frozen=True)
+class WaitRequest:
+    seconds: int
+    message: str
+    checkpoint: str
 
 
 def now():
@@ -57,6 +80,9 @@ def load_config(path):
         raise ValueError("worker.mention must be an @name")
     if type(settings.get("poll_seconds", 60)) is not int or settings.get("poll_seconds", 60) < 10:
         raise ValueError("worker.poll_seconds must be an integer of at least 10")
+    timeout = settings.get("request_timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    if type(timeout) is not int or timeout < 1:
+        raise ValueError("worker.request_timeout_seconds must be a positive integer")
     repos = config["repositories"]
     if not repos or len({repo.casefold() for repo in repos}) != len(repos):
         raise ValueError("Configure at least one repository and avoid duplicate names")
@@ -77,7 +103,7 @@ def load_config(path):
         settings["token_file"] = token_file
         for name, profile in settings.get("profiles", {}).items():
             command = profile["command"]
-            limit = profile.get("timeout_seconds", 900)
+            limit = profile.get("timeout_seconds", timeout)
             if (not PROFILE_NAME.fullmatch(name) or not isinstance(command, list)
                     or not command or not all(isinstance(arg, str) for arg in command)
                     or not Path(command[0]).is_absolute()):
@@ -191,7 +217,7 @@ def initialize(path):
                 target_kind TEXT NOT NULL DEFAULT 'pr',
                 sha TEXT NOT NULL, source TEXT NOT NULL, command TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'pending', progress TEXT, result TEXT, reply INTEGER,
-                published INTEGER NOT NULL DEFAULT 0
+                published INTEGER NOT NULL DEFAULT 0, deadline_at REAL, wake_at REAL, checkpoint TEXT
             );
         """)
         db.execute("BEGIN")
@@ -202,8 +228,15 @@ def initialize(path):
             db.execute("ALTER TABLE jobs ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'pr'")
         if "progress" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN progress TEXT")
+        if "deadline_at" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN deadline_at REAL")
+        if "wake_at" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN wake_at REAL")
+        if "checkpoint" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN checkpoint TEXT")
         db.execute("""
-            UPDATE jobs SET state = 'done', progress = NULL, result = ?, published = 0 WHERE state = 'running'
+            UPDATE jobs SET state = 'done', progress = NULL, wake_at = NULL, result = ?, published = 0
+            WHERE state = 'running'
         """, ("**Interrupted.** The worker stopped during execution. Check its local logs before resubmitting.",))
 
 
@@ -315,51 +348,102 @@ def log_process_failure(job, operation, output):
     LOG.warning("%s for %s: %s", operation, job["key"], output.read().decode(errors="replace").strip())
 
 
+def remaining_seconds(deadline, limit=None):
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("Agentbot request", 0)
+    return remaining if limit is None else min(remaining, limit)
+
+
+def prepare_checkout(job, checkout, git, env, github, deadline):
+    checkout.mkdir()
+    git_env = {
+        name: value for name, value in env.items()
+        if not name.startswith(("GIT_CONFIG", "GIT_TRACE"))
+        and name not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE")
+    }
+    git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    repo = job["repo"]
+    remote = f"https://github.com/{repo}.git"
+    revision = job["sha"] or "HEAD"
+    with tempfile.TemporaryFile() as output:
+        status = run_process(
+            [git, "init", "--quiet", "--template="], None, remaining_seconds(deadline, 30), output,
+            stderr=subprocess.STDOUT, cwd=checkout, env=git_env,
+        )
+        if status == 0:
+            token = github.token(repo)
+            auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            fetch_env = {**git_env, "AGENTBOT_FETCH_AUTH": f"Authorization: Basic {auth}"}
+            status = run_process(
+                [git, "--config-env=http.https://github.com/.extraHeader=AGENTBOT_FETCH_AUTH",
+                 "fetch", "--quiet", "--no-tags", "--depth=1", "--", remote, revision],
+                None, remaining_seconds(deadline, 180), output, stderr=subprocess.STDOUT,
+                cwd=checkout, env=fetch_env,
+            )
+        if status == 0:
+            status = run_process(
+                [git, "checkout", "--quiet", "--detach", "FETCH_HEAD"], None, remaining_seconds(deadline, 120),
+                output, stderr=subprocess.STDOUT, cwd=checkout, env=git_env,
+            )
+        if status:
+            log_process_failure(job, "Could not prepare checkout", output)
+    return status == 0
+
+
+def read_codex_result(answer):
+    if not answer.is_file():
+        return "**Failed.** Codex returned no final message. See the worker's local log."
+    with answer.open("rb") as file:
+        raw = file.read(64_001)
+    if not raw:
+        return "**Failed.** Codex returned no final message. See the worker's local log."
+    if len(raw) > 64_000:
+        raise ValueError("Codex final response exceeded the structured output limit")
+    decoded = json.loads(raw)
+    if not isinstance(decoded, dict) or not isinstance(decoded.get("message"), str):
+        raise ValueError("Codex returned an invalid structured response")
+    message = decoded["message"].strip()
+    if not message:
+        raise ValueError("Codex returned an empty response")
+    if len(message) > 12_000:
+        message = message[:12_000] + "\n\n[Output truncated.]"
+    if decoded.get("action") == "complete":
+        return message
+    seconds, checkpoint = decoded.get("wait_seconds"), decoded.get("checkpoint")
+    if (decoded.get("action") == "wait" and type(seconds) is int and seconds > 0
+            and isinstance(checkpoint, str) and checkpoint.strip()):
+        return WaitRequest(seconds, message, checkpoint.strip()[:6000])
+    raise ValueError("Codex did not provide a valid wait interval and checkpoint")
+
+
 def run_codex(job, request, *, github, state_dir, progress):
     git, codex = shutil.which("git"), shutil.which("codex")
     if not git or not codex:
         return "**Blocked.** The deployment host needs Git and the Codex CLI on its PATH."
-    workspaces = state_dir / "workspaces"
+    deadline = job["deadline_at"]
+    checkpoint = job["checkpoint"]
+    request_id = sha256(job["key"].encode()).hexdigest()[:24]
+    job_dir = state_dir / "workspaces" / f"request-{request_id}"
+    checkout = job_dir / "repo"
     try:
-        progress(job["key"], "Preparing the repository checkout.")
-        workspaces.mkdir(mode=0o700, exist_ok=True)
-        job_dir = Path(tempfile.mkdtemp(prefix="request-", dir=workspaces))
-        checkout = job_dir / "repo"
-        checkout.mkdir()
         env = {name: value for name, value in os.environ.items() if name not in GITHUB_TOKEN_ENV}
-        git_env = {
-            name: value for name, value in env.items()
-            if not name.startswith(("GIT_CONFIG", "GIT_TRACE"))
-            and name not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE")
-        }
-        git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-        repo = job["repo"]
-        remote = f"https://github.com/{repo}.git"
-        revision = job["sha"] or "HEAD"
-        with tempfile.TemporaryFile() as output:
-            status = run_process(
-                [git, "init", "--quiet", "--template="], None, 30, output,
-                stderr=subprocess.STDOUT, cwd=checkout, env=git_env,
-            )
-            if status == 0:
-                token = github.token(repo)
-                auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-                fetch_env = {**git_env, "AGENTBOT_FETCH_AUTH": f"Authorization: Basic {auth}"}
-                status = run_process(
-                    [git, "--config-env=http.https://github.com/.extraHeader=AGENTBOT_FETCH_AUTH",
-                     "fetch", "--quiet", "--no-tags", "--depth=1", "--", remote, revision],
-                    None, 180, output, stderr=subprocess.STDOUT, cwd=checkout, env=fetch_env,
-                )
-            if status == 0:
-                status = run_process(
-                    [git, "checkout", "--quiet", "--detach", "FETCH_HEAD"], None, 120, output,
-                    stderr=subprocess.STDOUT, cwd=checkout, env=git_env,
-                )
-            if status:
-                log_process_failure(job, "Could not prepare checkout", output)
+        if checkpoint:
+            if not (checkout / ".git").is_dir():
+                return "**Blocked.** The saved checkout for this request is missing."
+        else:
+            progress(job["key"], "Preparing the repository checkout.")
+            job_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                prepared = prepare_checkout(job, checkout, git, env, github, deadline)
+            except subprocess.TimeoutExpired:
+                if time.time() >= deadline:
+                    raise
+                return "**Blocked.** A Git checkout command reached its timeout. See the worker's local log."
+            if not prepared:
                 return "**Blocked.** The worker could not prepare the checkout. See its local log."
 
-        context = f"{job['target_kind']} #{job['target_number']} in {repo}"
+        context = f"{job['target_kind']} #{job['target_number']} in {job['repo']}"
         prompt = (
             f"Work in the current repository checkout for this GitHub request on {context}.\n"
             "Carry out the user's request there using tools available in the sandbox. "
@@ -370,31 +454,39 @@ def run_codex(job, request, *, github, state_dir, progress):
             "checks, numbers, or fallback results. A successful fallback does not change the "
             "outcome of the requested work. Use a final Artifacts line with checkout-relative paths "
             "when useful. Omit routine details and keep the reply concise. "
+            "If the user needs results from a separately submitted job that is still running, "
+            "yield to the worker instead of sleeping in a shell. Return action=wait, "
+            "a short GitHub status in message, a positive wait_seconds, and a private checkpoint "
+            "with the job ID, a status command or result path, work done, and the next step. "
+            "Return action=complete with wait_seconds=0 and an empty checkpoint when done, "
+            "including when the request only asked for submission and you have submitted it. "
             "Do not include credentials, private host details, or unrelated local data.\n\n"
             f"User request:\n{request}"
         )
-        answer = job_dir / "answer.md"
-        progress(job["key"], "Codex is working in the checkout.")
+        if checkpoint:
+            prompt += (
+                "\n\nCheckpoint from the previous run in this checkout:\n"
+                f"{checkpoint}\n\nCheck the existing job before taking further action. "
+                "Use its existing job ID and avoid submitting it again."
+            )
+        schema = job_dir / "reply-schema.json"
+        schema.write_text(json.dumps(REPLY_SCHEMA), encoding="utf-8")
+        answer = job_dir / "answer.json"
+        answer.write_text("", encoding="utf-8")
+        progress(job["key"], "Checking the submitted job." if checkpoint else "Codex is working in the checkout.")
         with tempfile.TemporaryFile() as output:
             status = run_process(
                 [codex, "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
-                 "--ephemeral", "--output-last-message", str(answer), "-"],
-                prompt.encode(), 1800, output, stderr=subprocess.STDOUT, cwd=checkout, env=env,
+                 "--ephemeral", "--output-schema", str(schema), "--output-last-message", str(answer), "-"],
+                prompt.encode(), remaining_seconds(deadline), output, stderr=subprocess.STDOUT, cwd=checkout, env=env,
             )
             if status:
                 log_process_failure(job, "Codex failed", output)
                 return f"**Failed.** Codex exited with status {status}. See the worker's local log."
-        if answer.is_file():
-            with answer.open("rb") as file:
-                body = file.read(12001)
-            result = body[:12000].decode(errors="replace").strip()
-            if len(body) > 12000:
-                result += "\n\n[Output truncated.]"
-            if result:
-                return result
-        return "**Failed.** Codex returned no final message. See the worker's local log."
+        return read_codex_result(answer)
     except subprocess.TimeoutExpired:
-        return "**Timed out.** The local request reached its time limit. See the worker's local log."
+        LOG.warning("Execution deadline reached for %s", job["key"])
+        return WAIT_TIMEOUT_RESULT if checkpoint else TIMEOUT_RESULT
     except (OSError, ValueError) as error:
         LOG.warning("Local request %s failed: %s", job["key"], error)
         return "**Failed.** The worker could not run this request. See its local log."
@@ -426,7 +518,8 @@ def execute(job, profiles, mention, chat):
     try:
         with tempfile.TemporaryFile() as output:
             status = run_process(
-                profile["command"], json.dumps(payload).encode(), profile.get("timeout_seconds", 900), output,
+                profile["command"], json.dumps(payload).encode(),
+                remaining_seconds(job["deadline_at"], profile.get("timeout_seconds")), output,
             )
             output.seek(0)
             body = output.read(6001)
@@ -471,9 +564,14 @@ def publish(github, job, result=None):
 
 def publish_updates(github, path, repos):
     with database(path) as db:
+        db.execute("""
+            UPDATE jobs SET state = 'done', result = ? || char(10) || char(10) || progress,
+                progress = NULL, wake_at = NULL, published = 0
+            WHERE state = 'waiting' AND deadline_at <= ?
+        """, (WAIT_TIMEOUT_RESULT, time.time()))
         jobs = db.execute("""
             SELECT * FROM jobs WHERE (state = 'pending' AND reply IS NULL)
-                OR (state IN ('running', 'done') AND published = 0)
+                OR (state IN ('running', 'waiting', 'done') AND published = 0)
             ORDER BY rowid
         """).fetchall()
     for job in jobs:
@@ -483,6 +581,9 @@ def publish_updates(github, path, repos):
             body = job["result"]
             if job["state"] == "running":
                 body = f"**Running.** {job['progress']}"
+            elif job["state"] == "waiting":
+                next_update = timestamp(datetime.fromtimestamp(job["wake_at"], timezone.utc))
+                body = f"**Waiting.** {job['progress']}\n\nNext scheduled update: {next_update}."
             reply = publish(github, job, body)
             with database(path) as db:
                 db.execute("""
@@ -504,29 +605,52 @@ def update_progress(path, key, progress):
 
 def run_jobs(path, config, mention, stop):
     chat = partial(run_codex, github=GitHub(config), state_dir=path.parent, progress=partial(update_progress, path))
+    timeout = config.get("worker", {}).get("request_timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS)
     if shutil.which("git") and shutil.which("codex"):
         LOG.info("Git and Codex CLI are available for natural-language requests")
     while not stop.is_set():
         with database(path) as db:
             jobs = db.execute("""
-                SELECT * FROM jobs WHERE state = 'pending' AND reply IS NOT NULL
+                SELECT * FROM jobs WHERE (state = 'pending' AND reply IS NOT NULL)
+                    OR (state = 'waiting' AND wake_at <= ?)
                 ORDER BY rowid
-            """).fetchall()
+            """, (time.time(),)).fetchall()
         for job in jobs:
             if stop.is_set():
                 break
             repo = config["repositories"].get(job["repo"])
             if repo is None:
                 continue
+            job = dict(job)
+            beginning = time.time()
+            deadline = job["deadline_at"] or beginning + timeout
+            if beginning >= deadline:
+                continue
+            job["deadline_at"] = deadline
+            checking = job["state"] == "waiting"
+            started = "Checking the submitted job." if checking else "Work has started on the deployment host."
             with database(path) as db:
-                db.execute("""
-                    UPDATE jobs SET state = 'running', progress = 'Work has started on the deployment host.',
-                        published = 0 WHERE key = ?
-                """, (job["key"],))
+                claimed = db.execute("""
+                    UPDATE jobs SET state = 'running', progress = ?, deadline_at = ?, wake_at = NULL,
+                        published = 0 WHERE key = ? AND state = ?
+                """, (started, deadline, job["key"], job["state"])).rowcount
+            if claimed != 1:
+                continue
             result = execute(job, repo.get("profiles", {}), mention, chat)
             with database(path) as db:
+                finished = time.time()
+                if isinstance(result, WaitRequest):
+                    if finished < deadline:
+                        wake_at = finished + min(result.seconds, deadline - finished)
+                        db.execute("""
+                            UPDATE jobs SET state = 'waiting', progress = ?, checkpoint = ?, wake_at = ?,
+                                published = 0 WHERE key = ?
+                        """, (result.message, result.checkpoint, wake_at, job["key"]))
+                        continue
+                    result = f"{WAIT_TIMEOUT_RESULT}\n\n{result.message}"
                 db.execute("""
-                    UPDATE jobs SET result = ?, state = 'done', progress = NULL, published = 0 WHERE key = ?
+                    UPDATE jobs SET result = ?, state = 'done', progress = NULL, wake_at = NULL,
+                        published = 0 WHERE key = ?
                 """, (result, job["key"]))
         stop.wait(5)
 

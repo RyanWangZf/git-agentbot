@@ -64,6 +64,12 @@ For work requests, write the task after the mention. For example, `@agentbot run
 
 Agentbot uses a checkout under the worker's local `workspaces` directory for each request. PR requests use the triggering commit, and issue requests use the default branch as fetched at execution time. Codex works in the checkout with a workspace-write sandbox. Workspaces and artifacts stay on the deployment machine.
 
+## Long-running jobs
+
+For a request such as `@agentbot submit training and tell me the final metrics`, Codex can submit work to a local scheduler, save the job ID and how to check it, and put the request in **Waiting**. The worker updates the original reply with the next scheduled check and can handle other requests in the meantime. When the check is due and the worker is free, it resumes in the same checkout with the saved checkpoint. Waiting requests survive worker restarts.
+
+The default request deadline is 24 hours from the start of execution, including time spent waiting. Set `request_timeout_seconds` under `[worker]` in `config.toml` and restart to change the default for future runs. A separately submitted job can continue after the request expires.
+
 ## Connect another repository
 
 Check that the saved GitHub CLI account can read and comment on the new repository's issues and PRs, then add a section to `config.toml`. The worker reloads repository settings while it runs.

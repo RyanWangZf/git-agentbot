@@ -6,6 +6,7 @@
 [worker]
 mention = "@agentbot"
 poll_seconds = 60
+request_timeout_seconds = 86400
 
 # Add one section per repository. The authenticated account needs access.
 [repositories."OWNER/REPO"]

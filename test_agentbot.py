@@ -143,6 +143,76 @@ class AgentbotTests(unittest.TestCase):
         self.assertTrue(self.github.replies[0]["body"].endswith("**Blocked.** The test requires macOS."))
         self.assertEqual(self.jobs()[0]["published"], 1)
 
+    def test_waiting_job_releases_runner_and_resumes_after_restart(self):
+        self.github.items[(self.repo, "/issues/comments")] = [
+            event(1, body="@agentbot submit a job"), event(2),
+        ]
+        self.poll()
+        repos = {self.repo: self.settings}
+        config = {"repositories": repos}
+        agentbot.publish_updates(self.github, self.state, repos)
+        stop = threading.Event()
+        started = 1000.0
+        deadline = started + 24 * 60 * 60
+
+        def submit_or_ping(job, *args):
+            self.assertEqual(job["deadline_at"], deadline)
+            if job["command"] == "ping":
+                stop.set()
+                return "Pong."
+            return agentbot.WaitRequest(60, "Training job 42 is queued.", "Check training job 42.")
+
+        with patch("agentbot.time.time", return_value=started):
+            with patch("agentbot.execute", side_effect=submit_or_ping):
+                agentbot.run_jobs(self.state, config, "@agentbot", stop)
+            agentbot.publish_updates(self.github, self.state, repos)
+        first, second = self.jobs()
+        self.assertEqual((first["state"], first["wake_at"], first["deadline_at"]), ("waiting", 1060.0, deadline))
+        self.assertEqual(second["result"], "Pong.")
+        self.assertIn("**Waiting.** Training job 42", self.github.replies[0]["body"])
+        self.assertIn("Next scheduled update: 1970-01-01T00:17:40Z.", self.github.replies[0]["body"])
+        agentbot.initialize(self.state)
+        self.assertEqual(self.jobs()[0]["state"], "waiting")
+        stop.clear()
+
+        def check_job(job, *args):
+            self.assertEqual(job["checkpoint"], "Check training job 42.")
+            self.assertEqual(job["deadline_at"], deadline)
+            stop.set()
+            return "**Completed.** Training job 42 finished."
+
+        with patch("agentbot.time.time", return_value=1060.0):
+            with patch("agentbot.execute", side_effect=check_job) as resumed:
+                agentbot.run_jobs(self.state, config, "@agentbot", stop)
+            agentbot.publish_updates(self.github, self.state, repos)
+        resumed.assert_called_once()
+        self.assertEqual(len(self.github.replies), 2)
+        self.assertEqual(self.github.replies[0]["id"], first["reply"])
+        self.assertTrue(self.github.replies[0]["body"].endswith("Training job 42 finished."))
+
+    def test_waiting_job_expires_at_the_original_deadline(self):
+        self.github.items[(self.repo, "/issues/comments")] = [event(1, body="@agentbot run training")]
+        self.poll()
+        repos = {self.repo: self.settings}
+        agentbot.publish_updates(self.github, self.state, repos)
+        stop = threading.Event()
+
+        def wait_past_deadline(*args):
+            stop.set()
+            return agentbot.WaitRequest(60, "Job 42 is running.", "Check job 42.")
+
+        config = {"repositories": repos, "worker": {"request_timeout_seconds": 20}}
+        with patch("agentbot.time.time", return_value=1000.0):
+            with patch("agentbot.execute", side_effect=wait_past_deadline):
+                agentbot.run_jobs(self.state, config, "@agentbot", stop)
+        job = self.jobs()[0]
+        self.assertEqual((job["wake_at"], job["deadline_at"]), (1020.0, 1020.0))
+        with patch("agentbot.time.time", return_value=1020.0):
+            agentbot.publish_updates(self.github, self.state, repos)
+        self.assertEqual(self.jobs()[0]["state"], "done")
+        self.assertIn("A separately submitted job may still be running.", self.github.replies[0]["body"])
+        self.assertTrue(self.github.replies[0]["body"].endswith("Job 42 is running."))
+
     def test_final_result_stays_pending_if_it_finishes_during_progress_publish(self):
         self.github.items[(self.repo, "/issues/comments")] = [event(1)]
         self.poll()
@@ -240,7 +310,8 @@ class AgentbotTests(unittest.TestCase):
         self.poll()
         profiles = {"ask": {"command": [sys.executable, "-c",
                                         "import json,sys; print(json.dumps(json.load(sys.stdin)))"]}}
-        result = agentbot.execute(self.jobs()[0], profiles, "@agentbot", Mock())
+        job = dict(self.jobs()[0]) | {"deadline_at": agentbot.time.time() + 60}
+        result = agentbot.execute(job, profiles, "@agentbot", Mock())
         payload = json.loads(result.split("\n\n", 1)[1])
         self.assertEqual(payload["request"], "echo $(whoami)")
         self.assertEqual(payload["repo"], self.repo)
@@ -259,24 +330,36 @@ class AgentbotTests(unittest.TestCase):
     def test_codex_sees_a_workspace_and_prompt_without_the_fetch_credential(self):
         self.github.items[(self.repo, "/pulls")] = [event(1, body="@agentbot run a smoke test")]
         self.poll()
-        job = self.jobs()[0]
+        job = dict(self.jobs()[0]) | {"deadline_at": agentbot.time.time() + 24 * 60 * 60}
         github = Mock()
         github.token.return_value = "fixture_token"
         progress = Mock()
 
         def run(command, data, timeout, output, **options):
+            if command[0] == "fake-git" and command[1] == "init":
+                (options["cwd"] / ".git").mkdir()
             if command[0] == "fake-codex":
                 answer = Path(command[command.index("--output-last-message") + 1])
-                answer.write_text("Smoke test completed.", encoding="utf-8")
+                if b"Checkpoint from the previous run" in data:
+                    body = {"action": "complete", "message": "Smoke test completed.", "wait_seconds": 0, "checkpoint": ""}
+                else:
+                    body = {"action": "wait", "message": "Job 42 is running.", "wait_seconds": 60, "checkpoint": "Check job 42."}
+                answer.write_text(json.dumps(body), encoding="utf-8")
             return 0
 
         with patch("agentbot.shutil.which", side_effect=lambda name: "fake-" + name):
             with patch("agentbot.run_process", side_effect=run) as runner:
-                result = agentbot.run_codex(
+                waiting = agentbot.run_codex(
                     job, job["command"], github=github, state_dir=self.state.parent, progress=progress,
+                )
+                resumed = job | {"checkpoint": waiting.checkpoint}
+                result = agentbot.run_codex(
+                    resumed, job["command"], github=github, state_dir=self.state.parent, progress=progress,
                 )
         fetch = runner.call_args_list[1]
         codex = runner.call_args_list[3]
+        resumed_codex = runner.call_args_list[4]
+        self.assertEqual(waiting, agentbot.WaitRequest(60, "Job 42 is running.", "Check job 42."))
         self.assertEqual(result, "Smoke test completed.")
         self.assertEqual(fetch.args[0][-1], "a" * 40)
         self.assertIn("AGENTBOT_FETCH_AUTH", fetch.kwargs["env"])
@@ -285,9 +368,13 @@ class AgentbotTests(unittest.TestCase):
         self.assertIn(b"at most three short bullets", codex.args[1])
         self.assertEqual(codex.kwargs["cwd"].name, "repo")
         self.assertIn("workspace-write", codex.args[0])
+        self.assertGreater(codex.args[2], 1800)
         self.assertNotIn("AGENTBOT_FETCH_AUTH", codex.kwargs["env"])
+        self.assertEqual(runner.call_count, 5)
+        self.assertEqual(codex.kwargs["cwd"], resumed_codex.kwargs["cwd"])
+        self.assertIn(b"Check job 42.", resumed_codex.args[1])
         self.assertEqual([args.args[1] for args in progress.call_args_list],
-                         ["Preparing the repository checkout.", "Codex is working in the checkout."])
+                         ["Preparing the repository checkout.", "Codex is working in the checkout.", "Checking the submitted job."])
 
     def test_token_selected_per_repo_and_reloaded_after_rotation(self):
         default = self.state.parent / "github-token"
