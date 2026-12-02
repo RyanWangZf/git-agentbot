@@ -2,10 +2,12 @@
 """Poll GitHub PRs and issues and dispatch configured local job launchers."""
 
 import argparse
+import base64
 import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -15,6 +17,7 @@ import time
 import tomllib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.error import HTTPError
@@ -25,11 +28,12 @@ from urllib.request import Request, urlopen
 API = "https://api.github.com"
 LOG = logging.getLogger("agentbot")
 OVERLAP = timedelta(minutes=5)
-REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+REPO_NAME = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 REPLY_MARKER = "<!-- agentbot:"
 TOKEN_VALUE = re.compile(r"[A-Za-z0-9_-]+")
 GH_TOKEN_TTL_SECONDS = 60
+GITHUB_TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 
 
 def now():
@@ -58,7 +62,8 @@ def load_config(path):
         raise ValueError("Configure at least one repository and avoid duplicate names")
     for repo, settings in repos.items():
         users = settings["allow_users"]
-        if not REPO_NAME.fullmatch(repo) or not isinstance(users, list) or not users:
+        if (not REPO_NAME.fullmatch(repo) or repo.endswith(("/.", "/.."))
+                or not isinstance(users, list) or not users):
             raise ValueError(f"Set owner/repo and a nonempty allow_users list for {repo}")
         if any(not isinstance(user, str) or not user.strip() for user in users):
             raise ValueError(f"Invalid GitHub login in allow_users for {repo}")
@@ -118,7 +123,7 @@ class GitHub:
         if saved and saved[0] == gh and time.monotonic() < saved[1]:
             return saved[2]
         env = os.environ.copy()
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        for name in GITHUB_TOKEN_ENV:
             env.pop(name, None)
         env["GH_PROMPT_DISABLED"] = "1"
         try:
@@ -207,10 +212,14 @@ def parse_request(item, mention, allowed_users):
     user = item.get("user") or {}
     if user.get("type") != "User" or user.get("login", "").casefold() not in allowed_users:
         return None
-    for line in body.splitlines():
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
         pieces = line.strip().split(maxsplit=1)
         if pieces and pieces[0].casefold() == mention.casefold():
-            return pieces[1] if len(pieces) > 1 else "help"
+            command = pieces[1] if len(pieces) > 1 else ""
+            if command.casefold() in ("ping", "help"):
+                return command
+            return "\n".join([command, *lines[index + 1:]]).strip() or "help"
     return None
 
 
@@ -272,23 +281,133 @@ def poll_repo(github, path, repo, config, mention):
         db.execute("UPDATE cursors SET since = ? WHERE repo = ?", (scan_start, repo))
 
 
-def execute(job, profiles, mention):
+def run_process(command, data, timeout, stdout, *, stderr=None, cwd=None, env=None):
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+        stdout=stdout, stderr=stderr, cwd=cwd, env=env, start_new_session=(os.name == "posix"),
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    ) as process:
+        try:
+            process.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                subprocess.run(
+                    [str(system_root / "System32" / "taskkill.exe"), "/PID", str(process.pid), "/T", "/F"],
+                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, check=False,
+                )
+                if process.poll() is None:
+                    process.kill()
+            raise
+        return process.returncode
+
+
+def log_process_failure(job, operation, output):
+    length = output.seek(0, os.SEEK_END)
+    output.seek(max(0, length - 4000))
+    LOG.warning("%s for %s: %s", operation, job["key"], output.read().decode(errors="replace").strip())
+
+
+def run_codex(job, request, *, github, state_dir):
+    git, codex = shutil.which("git"), shutil.which("codex")
+    if not git or not codex:
+        return "The deployment host needs Git and the Codex CLI on its PATH to run this request."
+    workspaces = state_dir / "workspaces"
+    try:
+        workspaces.mkdir(mode=0o700, exist_ok=True)
+        job_dir = Path(tempfile.mkdtemp(prefix="request-", dir=workspaces))
+        checkout = job_dir / "repo"
+        checkout.mkdir()
+        env = {name: value for name, value in os.environ.items() if name not in GITHUB_TOKEN_ENV}
+        git_env = {
+            name: value for name, value in env.items()
+            if not name.startswith(("GIT_CONFIG", "GIT_TRACE"))
+            and name not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE")
+        }
+        git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+        repo = job["repo"]
+        remote = f"https://github.com/{repo}.git"
+        revision = job["sha"] or "HEAD"
+        with tempfile.TemporaryFile() as output:
+            status = run_process(
+                [git, "init", "--quiet", "--template="], None, 30, output,
+                stderr=subprocess.STDOUT, cwd=checkout, env=git_env,
+            )
+            if status == 0:
+                token = github.token(repo)
+                auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+                fetch_env = {**git_env, "AGENTBOT_FETCH_AUTH": f"Authorization: Basic {auth}"}
+                status = run_process(
+                    [git, "--config-env=http.https://github.com/.extraHeader=AGENTBOT_FETCH_AUTH",
+                     "fetch", "--quiet", "--no-tags", "--depth=1", "--", remote, revision],
+                    None, 180, output, stderr=subprocess.STDOUT, cwd=checkout, env=fetch_env,
+                )
+            if status == 0:
+                status = run_process(
+                    [git, "checkout", "--quiet", "--detach", "FETCH_HEAD"], None, 120, output,
+                    stderr=subprocess.STDOUT, cwd=checkout, env=git_env,
+                )
+            if status:
+                log_process_failure(job, "Could not prepare checkout", output)
+                return "The worker could not prepare a checkout for this request. See its local log."
+
+        context = f"{job['target_kind']} #{job['target_number']} in {repo}"
+        prompt = (
+            f"Work in the current repository checkout for this GitHub request on {context}.\n"
+            "Carry out the user's request there using tools available in the sandbox. "
+            "Keep artifacts in this checkout and summarize what ran, what passed or failed, "
+            "and any blockers. The final response will be posted to GitHub. "
+            "Do not include credentials, private host details, or unrelated local data.\n\n"
+            f"User request:\n{request}"
+        )
+        answer = job_dir / "answer.md"
+        with tempfile.TemporaryFile() as output:
+            status = run_process(
+                [codex, "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
+                 "--ephemeral", "--output-last-message", str(answer), "-"],
+                prompt.encode(), 1800, output, stderr=subprocess.STDOUT, cwd=checkout, env=env,
+            )
+            if status:
+                log_process_failure(job, "Codex failed", output)
+                return f"Codex exited with status {status}. See the worker's local log."
+        if answer.is_file():
+            with answer.open("rb") as file:
+                body = file.read(12001)
+            result = body[:12000].decode(errors="replace").strip()
+            if len(body) > 12000:
+                result += "\n\n[Output truncated.]"
+            if result:
+                return result
+        return "Codex finished without a final message. See the worker's local log."
+    except subprocess.TimeoutExpired:
+        return "The local request reached its time limit. Check the worker's local log."
+    except (OSError, ValueError) as error:
+        LOG.warning("Local request %s failed: %s", job["key"], error)
+        return "The worker could not run this request. See its local log."
+
+
+def execute(job, profiles, mention, chat):
     command = job["command"]
     if command.casefold() == "ping":
         return "Pong."
     if command.casefold() == "help":
-        available = ", ".join(sorted(profiles)) or "(none configured)"
-        return f"Use `{mention} ping`, `{mention} run <profile>`, or `{mention} ask <question>`. Available profiles: {available}."
+        help_text = f"Start a comment with `{mention}` and describe what you want done. Use `{mention} ping` to check the worker."
+        if profiles:
+            help_text += " Configured launchers: " + ", ".join(sorted(profiles)) + "."
+        return help_text
     parts = command.split(maxsplit=1)
-    if len(parts) == 2 and parts[0].casefold() == "ask":
+    if len(parts) == 2 and parts[0].casefold() == "ask" and "ask" in profiles:
         name, request = "ask", parts[1]
-    elif len(parts) == 2 and parts[0].casefold() == "run" and PROFILE_NAME.fullmatch(parts[1]):
+    elif len(parts) == 2 and parts[0].casefold() == "run" and parts[1] in profiles:
         name, request = parts[1], ""
     else:
-        return f"Invalid command. Use `{mention} help`."
-    profile = profiles.get(name)
-    if not profile:
-        return f"Profile `{name}` is unavailable in this repository."
+        return chat(job, command)
+    profile = profiles[name]
     payload = {field: job[field] for field in ("key", "repo", "source")}
     if job["target_kind"] == "pr":
         payload.update(pr=job["target_number"], sha=job["sha"])
@@ -297,21 +416,9 @@ def execute(job, profiles, mention):
     payload.update(profile=name, request=request)
     try:
         with tempfile.TemporaryFile() as output:
-            with subprocess.Popen(
-                profile["command"], stdin=subprocess.PIPE, stdout=output,
-                start_new_session=(os.name == "posix"),
-            ) as process:
-                try:
-                    process.communicate(json.dumps(payload).encode(), timeout=profile.get("timeout_seconds", 900))
-                except subprocess.TimeoutExpired:
-                    if os.name == "posix":
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    else:
-                        process.kill()
-                    raise
+            status = run_process(
+                profile["command"], json.dumps(payload).encode(), profile.get("timeout_seconds", 900), output,
+            )
             output.seek(0)
             body = output.read(6001)
     except subprocess.TimeoutExpired:
@@ -322,8 +429,8 @@ def execute(job, profiles, mention):
     result = body[:6000].decode(errors="replace").strip()
     if len(body) > 6000:
         result += "\n\n[Output truncated.]"
-    status = "Completed." if process.returncode == 0 else f"Launcher failed (exit {process.returncode})."
-    return f"{status}\n\n{result}" if result else status
+    summary = "Completed." if status == 0 else f"Launcher failed (exit {status})."
+    return f"{summary}\n\n{result}" if result else summary
 
 
 def publish(github, job, result=None):
@@ -373,6 +480,9 @@ def publish_updates(github, path, repos):
 
 
 def run_jobs(path, config, mention, stop):
+    chat = partial(run_codex, github=GitHub(config), state_dir=path.parent)
+    if shutil.which("git") and shutil.which("codex"):
+        LOG.info("Git and Codex CLI are available for natural-language requests")
     while not stop.is_set():
         with database(path) as db:
             jobs = db.execute("""
@@ -387,7 +497,7 @@ def run_jobs(path, config, mention, stop):
                 continue
             with database(path) as db:
                 db.execute("UPDATE jobs SET state = 'running' WHERE key = ?", (job["key"],))
-            result = execute(job, repo.get("profiles", {}), mention)
+            result = execute(job, repo.get("profiles", {}), mention, chat)
             with database(path) as db:
                 db.execute("UPDATE jobs SET result = ?, state = 'done' WHERE key = ?", (result, job["key"]))
         stop.wait(5)

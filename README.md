@@ -1,10 +1,12 @@
 # Git Agentbot
 
-Run Agentbot on a Windows or macOS machine and connect it to one or more GitHub repositories. You can send requests from any device in a PR or issue comment. Replies appear under the GitHub account the worker uses. Each repository has its own allowed users and job profiles.
+Run Agentbot on a Windows, macOS, or Linux machine and connect it to one or more GitHub repositories. Send a request from any device in a PR or issue comment. Agentbot runs Codex locally and replies under the worker's GitHub account. Each repository has its own list of allowed GitHub users.
 
 ## Prepare the deployment machine
 
 Install Python 3.11 or newer and GitHub CLI. Agentbot uses the active GitHub CLI login for the OS user running the worker. Run `gh auth status` on that machine to check the account. Use `gh auth login` if the user has no saved login. Give that account permission to read and comment on the target repository's PRs and issues. The worker reads the saved credential at runtime. [GitHub CLI login](https://cli.github.com/manual/gh_auth_login)
+
+For natural-language requests, install Git and the Codex CLI on the worker's PATH. Run `codex login status` as the deployment user to check access. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 Clone this repository on the deployment machine.
 
@@ -43,9 +45,22 @@ The installer loads the `io.github.git-agentbot` LaunchAgent immediately and at 
 tail -f "$HOME/Library/Application Support/GitAgentbot/agentbot.log"
 ```
 
+## Install on Linux
+
+Run as the Linux user whose `gh` and Codex logins the worker should use. The installer uses that account's systemd user manager.
+
+```bash
+bash deploy-linux.sh OWNER/REPO GITHUB_LOGIN
+journalctl --user -u git-agentbot.service -f
+```
+
+The installer enables and starts `git-agentbot.service`. Settings and state live under `~/.local/share/git-agentbot` by default. The installer also honors `XDG_DATA_HOME` and `XDG_CONFIG_HOME`. To keep the user service running after logout or start it before login, enable lingering for the deployment user with `loginctl enable-linger "$USER"`. The service needs access to that user's saved credentials when it runs. [systemd lingering](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)
+
 ## Test from another machine
 
-Keep the deployment machine awake and its OS user signed in. Wait for `Watching PRs and issue comments in OWNER/REPO` in the worker log. From another machine, post `@agentbot ping` as a new comment on an issue or a PR using an allowed GitHub account. A new PR can also include the command on its own line in the description. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account used by the worker can also send requests.
+Keep the deployment machine awake. Keep the OS user signed in on Windows and macOS. Wait for `Watching PRs and issue comments in OWNER/REPO` in the worker log. From another machine, post `@agentbot ping` as a new comment on an issue or a PR using an allowed GitHub account. A new PR can also include the command on its own line in the description. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account used by the worker can also send requests.
+
+For work requests, write the task after the mention. For example, `@agentbot run a smoke test and tell me what passed`. Agentbot uses a checkout under the worker's local `workspaces` directory for each request. PR requests use the triggering commit, and issue requests use the default branch as fetched at execution time. Codex works in the checkout with a workspace-write sandbox and posts its final response on GitHub. Workspaces and artifacts stay on the deployment machine.
 
 ## Connect another repository
 
@@ -58,11 +73,11 @@ allow_users = ["maintainer-login"]
 
 ## Use a personal access token file
 
-To use a separately scoped token, pass `-TokenFile C:\path\to\github-token` on Windows or set `AGENTBOT_TOKEN_FILE` on macOS. For one repository, set its `token_file` in `config.toml`. Relative token paths start in the folder containing the TOML file.
+To use a separately scoped token, pass `-TokenFile C:\path\to\github-token` on Windows or set `AGENTBOT_TOKEN_FILE` on macOS or Linux. For one repository, set its `token_file` in `config.toml`. Relative token paths start in the folder containing the TOML file.
 
-Scope a fine-grained token to the target repository with **Pull requests: Read and write** and **Issues: Read and write**. GitHub limits fine-grained token contributions on repositories where you are an outside collaborator. [Fine-grained token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations)
+Scope a fine-grained token to the target repository with **Pull requests: Read and write** and **Issues: Read and write**. Grant **Contents: Read-only** for Codex to fetch the code. GitHub limits fine-grained token contributions on repositories where you are an outside collaborator. [Fine-grained token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations)
 
-## Configure work
+## Configure optional launchers
 
 Add profiles under the target repository in `config.toml`. Replace each example command with the absolute path to a launcher on the deployment machine.
 
@@ -77,13 +92,13 @@ timeout_seconds = 600
 ```
 
 - `@agentbot ping` tests GitHub reception and replies.
-- `@agentbot help` lists the repository's configured profiles.
+- `@agentbot help` shows usage and lists any configured launchers.
 - `@agentbot run cpu-smoke` starts that repository's configured smoke launcher.
 - `@agentbot ask Why is this test failing?` sends a question to the configured `ask` launcher.
 
 The launcher is a host-owned executable. It reads one JSON object from stdin with `key` (request ID), `repo`, `pr`, `sha`, `source`, `profile` and `request` (question text or an empty string). Issue requests include an `issue` number and set `pr` and `sha` to null. The launcher can select a revision according to its own configuration for issue requests. It returns final Markdown on stdout and a success or failure exit status. Stderr goes to the service logs. Use `key` as an idempotency key when submitting jobs to a scheduler. Include the actual validated revision and any job or artifact link in the final report.
 
-A smoke-test launcher can run the target repository's test command. A GPU or training launcher can submit to your existing executor and wait for its final result. An `ask` launcher can delegate to `codex exec` in a read-only sandbox with repository context. Use host-owned launchers as adapters to isolated runners for PR code and model sessions, and keep GitHub credentials on the worker host. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+A smoke-test launcher can run the target repository's test command. A GPU or training launcher can submit to your existing executor and wait for its final result. Use host-owned launchers as adapters to isolated runners for PR code and model sessions, and keep GitHub credentials on the worker host.
 
 ## Operation
 

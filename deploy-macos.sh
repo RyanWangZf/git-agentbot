@@ -76,6 +76,7 @@ fi
 
 "$python" - "$staging" "$install_dir" "$label" "$mention" "$python" "$gh" "$repo" "$@" <<'PY'
 import json
+import os
 import plistlib
 import sys
 from pathlib import Path
@@ -101,6 +102,7 @@ job = {
         "--state", str(home / "jobs.db"), "--log", str(home / "agentbot.log"),
     ],
     "WorkingDirectory": str(home),
+    "EnvironmentVariables": {"PATH": os.environ.get("PATH", os.defpath)},
     "RunAtLoad": True,
     "KeepAlive": True,
     "ThrottleInterval": 10,

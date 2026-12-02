@@ -1,6 +1,6 @@
 [github]
 # Reuse the active GitHub CLI login by default.
-# gh_path = "/opt/homebrew/bin/gh"
+# gh_path = "/absolute/path/to/gh"
 # token_file = "github-token"  # Optional PAT file instead of gh.
 
 [worker]
@@ -8,12 +8,12 @@ mention = "@agentbot"
 poll_seconds = 60
 
 # Add one section per repository. The authenticated account needs access.
-[repositories."RyanWangZf/UltraMAS"]
-allow_users = ["RyanWangZf"]
+[repositories."OWNER/REPO"]
+allow_users = ["GITHUB_LOGIN"]
 
 # Uncomment after provisioning the corresponding operator-owned launcher.
-# [repositories."RyanWangZf/UltraMAS".profiles.cpu-smoke]
-# command = ["/opt/agentbot-launchers/ultramas-cpu-smoke"]
+# [repositories."OWNER/REPO".profiles.cpu-smoke]
+# command = ["/path/to/cpu-smoke"]
 # timeout_seconds = 900
 
 # [repositories."another-owner/another-repo"]

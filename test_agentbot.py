@@ -195,11 +195,47 @@ class AgentbotTests(unittest.TestCase):
         self.poll()
         profiles = {"ask": {"command": [sys.executable, "-c",
                                         "import json,sys; print(json.dumps(json.load(sys.stdin)))"]}}
-        result = agentbot.execute(self.jobs()[0], profiles, "@agentbot")
+        result = agentbot.execute(self.jobs()[0], profiles, "@agentbot", Mock())
         payload = json.loads(result.split("\n\n", 1)[1])
         self.assertEqual(payload["request"], "echo $(whoami)")
         self.assertEqual(payload["repo"], self.repo)
         self.assertEqual(payload["sha"], "a" * 40)
+
+    def test_natural_language_after_mention_runs_without_a_profile(self):
+        request = "run a smoke test of the autoresearch\nand report the actual results"
+        self.github.items[(self.repo, "/issues/comments")] = [event(1, body=f"@agentbot {request}")]
+        self.poll()
+        job = self.jobs()[0]
+        chat = Mock(return_value="Smoke test completed.")
+        result = agentbot.execute(job, {}, "@agentbot", chat)
+        self.assertEqual(result, "Smoke test completed.")
+        chat.assert_called_once_with(job, request)
+
+    def test_codex_sees_a_workspace_and_prompt_without_the_fetch_credential(self):
+        self.github.items[(self.repo, "/pulls")] = [event(1, body="@agentbot run a smoke test")]
+        self.poll()
+        job = self.jobs()[0]
+        github = Mock()
+        github.token.return_value = "fixture_token"
+
+        def run(command, data, timeout, output, **options):
+            if command[0] == "fake-codex":
+                answer = Path(command[command.index("--output-last-message") + 1])
+                answer.write_text("Smoke test completed.", encoding="utf-8")
+            return 0
+
+        with patch("agentbot.shutil.which", side_effect=lambda name: "fake-" + name):
+            with patch("agentbot.run_process", side_effect=run) as runner:
+                result = agentbot.run_codex(job, job["command"], github=github, state_dir=self.state.parent)
+        fetch = runner.call_args_list[1]
+        codex = runner.call_args_list[3]
+        self.assertEqual(result, "Smoke test completed.")
+        self.assertEqual(fetch.args[0][-1], "a" * 40)
+        self.assertIn("AGENTBOT_FETCH_AUTH", fetch.kwargs["env"])
+        self.assertIn(b"run a smoke test", codex.args[1])
+        self.assertEqual(codex.kwargs["cwd"].name, "repo")
+        self.assertIn("workspace-write", codex.args[0])
+        self.assertNotIn("AGENTBOT_FETCH_AUTH", codex.kwargs["env"])
 
     def test_token_selected_per_repo_and_reloaded_after_rotation(self):
         default = self.state.parent / "github-token"
