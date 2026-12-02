@@ -13,12 +13,14 @@ git clone https://github.com/RyanWangZf/git-agentbot.git
 cd git-agentbot
 ```
 
+In the examples below, replace `OWNER/REPO` with the target repository and `GITHUB_LOGIN` with an account allowed to send requests.
+
 ## Install on Windows
 
 Run from Windows PowerShell or PowerShell 7.
 
 ```powershell
-.\deploy.ps1 -Repository RyanWangZf/UltraMAS -AllowedUser RyanWangZf
+.\deploy.ps1 -Repository OWNER/REPO -AllowedUser GITHUB_LOGIN
 ```
 
 The `GitAgentbot` scheduled task starts immediately and at sign-in for the current Windows user. The installer keeps settings and state under `%LOCALAPPDATA%\GitAgentbot`. Pass `-Mention @mybot` to choose a prefix, or `-Check` to run credential and repository read checks only.
@@ -32,7 +34,7 @@ Get-Content "$env:LOCALAPPDATA\GitAgentbot\agentbot.log" -Wait
 Run from a logged-in macOS desktop session.
 
 ```bash
-bash deploy-macos.sh RyanWangZf/UltraMAS RyanWangZf
+bash deploy-macos.sh OWNER/REPO GITHUB_LOGIN
 ```
 
 The installer loads the `io.github.git-agentbot` LaunchAgent immediately and at login. Agentbot stores its settings and state in `~/Library/Application Support/GitAgentbot`. Set `AGENTBOT_MENTION=@mybot` to choose a prefix.
@@ -43,7 +45,7 @@ tail -f "$HOME/Library/Application Support/GitAgentbot/agentbot.log"
 
 ## Test from another machine
 
-Keep the deployment machine awake and its OS user signed in. Wait for `Watching PRs and issue comments in RyanWangZf/UltraMAS` in the worker log. From another machine, post `@agentbot ping` as a new comment on an issue or a PR using an allowed GitHub account. A new PR can also include the command on its own line in the description. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account used by the worker can also send requests.
+Keep the deployment machine awake and its OS user signed in. Wait for `Watching PRs and issue comments in OWNER/REPO` in the worker log. From another machine, post `@agentbot ping` as a new comment on an issue or a PR using an allowed GitHub account. A new PR can also include the command on its own line in the description. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account used by the worker can also send requests.
 
 ## Connect another repository
 
@@ -58,19 +60,19 @@ allow_users = ["maintainer-login"]
 
 To use a separately scoped token, pass `-TokenFile C:\path\to\github-token` on Windows or set `AGENTBOT_TOKEN_FILE` on macOS. For one repository, set its `token_file` in `config.toml`. Relative token paths start in the folder containing the TOML file.
 
-For UltraMAS, a fine-grained token can be scoped to `RyanWangZf/UltraMAS` with **Pull requests: Read and write** and **Issues: Read and write**. GitHub limits fine-grained token contributions on repositories where you are an outside collaborator. [Fine-grained token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations)
+Scope a fine-grained token to the target repository with **Pull requests: Read and write** and **Issues: Read and write**. GitHub limits fine-grained token contributions on repositories where you are an outside collaborator. [Fine-grained token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations)
 
 ## Configure work
 
-Add repository-specific profiles to the local `config.toml`.
+Add profiles under the target repository in `config.toml`. Replace each example command with the absolute path to a launcher on the deployment machine.
 
 ```toml
-[repositories."RyanWangZf/UltraMAS".profiles.cpu-smoke]
-command = ["/opt/agentbot-launchers/ultramas-cpu-smoke"]
+[repositories."OWNER/REPO".profiles.cpu-smoke]
+command = ["/path/to/cpu-smoke"]
 timeout_seconds = 900
 
-[repositories."RyanWangZf/UltraMAS".profiles.ask]
-command = ["/opt/agentbot-launchers/ultramas-ask"]
+[repositories."OWNER/REPO".profiles.ask]
+command = ["/path/to/ask"]
 timeout_seconds = 600
 ```
 
@@ -81,7 +83,7 @@ timeout_seconds = 600
 
 The launcher is a host-owned executable. It reads one JSON object from stdin with `key` (request ID), `repo`, `pr`, `sha`, `source`, `profile` and `request` (question text or an empty string). Issue requests include an `issue` number and set `pr` and `sha` to null. The launcher can select a revision according to its own configuration for issue requests. It returns final Markdown on stdout and a success or failure exit status. Stderr goes to the service logs. Use `key` as an idempotency key when submitting jobs to a scheduler. Include the actual validated revision and any job or artifact link in the final report.
 
-For UltraMAS, the CPU launcher can delegate to a job that runs `python -m ultramas --benchmark kernel_builder verify --profile mac-test --candidate baselines/vanilla`. A GPU or training launcher can submit to your existing executor and wait for its final result. An `ask` launcher can delegate to `codex exec` in a read-only sandbox with repository context. Use host-owned launchers as adapters to isolated runners for PR code and model sessions, and keep GitHub credentials on the worker host. [UltraMAS CPU entry point](https://github.com/RyanWangZf/UltraMAS#installation) · [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+A smoke-test launcher can run the target repository's test command. A GPU or training launcher can submit to your existing executor and wait for its final result. An `ask` launcher can delegate to `codex exec` in a read-only sandbox with repository context. Use host-owned launchers as adapters to isolated runners for PR code and model sessions, and keep GitHub credentials on the worker host. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 ## Operation
 
