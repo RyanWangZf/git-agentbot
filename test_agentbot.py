@@ -20,13 +20,13 @@ class FakeGitHub:
         self.items = {}
         self.replies = []
         self.account = "maintainer"
-        self.repo = []
+        self.posted_to = []
 
     def login(self, repo):
         return self.account
 
     def pages(self, repo, path, **query):
-        if path.endswith("/issues/7/comments"):
+        if path.endswith(("/issues/7/comments", "/issues/8/comments")):
             return iter(self.replies)
         return iter(self.items.get((repo, path.split(f"/repos/{repo}")[1]), []))
 
@@ -34,9 +34,13 @@ class FakeGitHub:
         if method == "GET":
             if path.endswith("/pulls/7"):
                 return {"number": 7, "head": {"sha": "a" * 40}}, ""
+            if path.endswith("/issues/7"):
+                return {"number": 7, "pull_request": {"url": path.replace("/issues/", "/pulls/")}}, ""
+            if path.endswith("/issues/8"):
+                return {"number": 8}, ""
             raise HTTPError(path, 404, "missing", None, io.BytesIO())
-        self.repo.append(repo)
         if method == "POST":
+            self.posted_to.append(path)
             reply = {"id": 100 + len(self.replies), "user": {"login": self.account}, **data}
             self.replies.append(reply)
             return reply, ""
@@ -82,7 +86,7 @@ class AgentbotTests(unittest.TestCase):
         self.github.items[(self.repo, "/issues/comments")] = [
             event(1), event(2, age=-1), event(3, login="outsider"),
             event(4, login="maintainer", kind="Bot"), event(5, body="@agentbot-else ping"),
-            {**event(6), "issue_url": "https://api.github.com/repos/owner/target/issues/8"},
+            {**event(6), "issue_url": "https://api.github.com/repos/owner/target/issues/999"},
         ]
         self.github.items[(self.repo, "/pulls/comments")] = [event(1)]
         self.poll()
@@ -114,6 +118,57 @@ class AgentbotTests(unittest.TestCase):
         self.assertEqual(len(self.github.replies), 1)
         self.assertTrue(self.github.replies[0]["body"].endswith("Pong."))
         self.assertEqual(self.jobs()[0]["published"], 1)
+
+    def test_issue_comment_queues_and_updates_the_same_reply(self):
+        issue_comment = {
+            **event(2, age=30),
+            "issue_url": "https://api.github.com/repos/owner/target/issues/8",
+            "html_url": "https://github.com/owner/target/issues/8#issuecomment-2",
+        }
+        self.poll()
+        self.github.items[(self.repo, "/issues/comments")] = [issue_comment]
+        self.poll(60)
+        job = self.jobs()[0]
+        self.assertEqual((job["target_kind"], job["target_number"]), ("issue", 8))
+        repos = {self.repo: self.settings}
+        agentbot.publish_updates(self.github, self.state, repos)
+        self.assertEqual(self.github.posted_to, [f"/repos/{self.repo}/issues/8/comments"])
+        self.assertTrue(self.github.replies[0]["body"].endswith("Queued."))
+        stop = threading.Event()
+        execute = agentbot.execute
+
+        def complete(*args):
+            stop.set()
+            return execute(*args)
+
+        with patch("agentbot.execute", side_effect=complete):
+            agentbot.run_jobs(self.state, {"repositories": repos}, "@agentbot", stop)
+        agentbot.publish_updates(self.github, self.state, repos)
+        self.assertEqual(len(self.github.replies), 1)
+        self.assertTrue(self.github.replies[0]["body"].endswith("Pong."))
+        self.assertNotIn(" · Commit ", self.github.replies[0]["body"])
+
+    def test_existing_pr_jobs_keep_tracking_and_reply_ids_after_upgrade(self):
+        old_db = self.state.with_name("existing.db")
+        with agentbot.database(old_db) as db:
+            db.executescript("""
+                CREATE TABLE jobs (
+                    key TEXT PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL,
+                    sha TEXT NOT NULL, source TEXT NOT NULL, command TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending', result TEXT, reply INTEGER,
+                    published INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO jobs VALUES (
+                    'owner/target:comment:1', 'owner/target', 7, 'commit-sha',
+                    'request-url', 'ping', 'done', 'Pong.', 100, 1
+                );
+            """)
+        agentbot.initialize(old_db)
+        agentbot.initialize(old_db)
+        with agentbot.database(old_db) as db:
+            job = db.execute("SELECT * FROM jobs").fetchone()
+        self.assertEqual((job["target_kind"], job["target_number"], job["reply"]), ("pr", 7, 100))
+        self.assertEqual((job["state"], job["sha"], job["published"]), ("done", "commit-sha", 1))
 
     def test_generated_reply_with_command_does_not_trigger_itself(self):
         self.github.items[(self.repo, "/issues/comments")] = [event(1)]

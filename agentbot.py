@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Poll GitHub PRs and dispatch explicitly configured local job launchers."""
+"""Poll GitHub PRs and issues and dispatch configured local job launchers."""
 
 import argparse
 import json
@@ -182,12 +182,19 @@ def initialize(path):
                 repo TEXT PRIMARY KEY, since TEXT NOT NULL, enabled TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS jobs (
-                key TEXT PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL,
+                key TEXT PRIMARY KEY, repo TEXT NOT NULL, target_number INTEGER NOT NULL,
+                target_kind TEXT NOT NULL DEFAULT 'pr',
                 sha TEXT NOT NULL, source TEXT NOT NULL, command TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'pending', result TEXT, reply INTEGER,
                 published INTEGER NOT NULL DEFAULT 0
             );
         """)
+        db.execute("BEGIN")
+        columns = {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}
+        if "pr" in columns:
+            db.execute("ALTER TABLE jobs RENAME COLUMN pr TO target_number")
+        if "target_kind" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'pr'")
         db.execute("""
             UPDATE jobs SET state = 'done', result = ?, published = 0 WHERE state = 'running'
         """, ("Worker stopped during execution. Check the launcher before resubmitting.",))
@@ -205,6 +212,20 @@ def parse_request(item, mention, allowed_users):
         if pieces and pieces[0].casefold() == mention.casefold():
             return pieces[1] if len(pieces) > 1 else "help"
     return None
+
+
+def resolve_target(github, repo, kind, item):
+    if kind == "pr":
+        return item["number"], "pr", item["head"]["sha"]
+    url_field = "issue_url" if kind == "comment" else "pull_request_url"
+    number = int(item[url_field].rsplit("/", 1)[1])
+    prefix = f"/repos/{repo}"
+    if kind == "comment":
+        issue, _ = github.send(repo, f"{prefix}/issues/{number}")
+        if not issue.get("pull_request"):
+            return number, "issue", ""
+    pr, _ = github.send(repo, f"{prefix}/pulls/{number}")
+    return number, "pr", pr["head"]["sha"]
 
 
 def poll_repo(github, path, repo, config, mention):
@@ -235,23 +256,18 @@ def poll_repo(github, path, repo, config, mention):
             with database(path) as db:
                 if db.execute("SELECT 1 FROM jobs WHERE key = ?", (key,)).fetchone():
                     continue
-            if kind == "pr":
-                pr = item
-            else:
-                url_field = "issue_url" if kind == "comment" else "pull_request_url"
-                number = int(item[url_field].rsplit("/", 1)[1])
-                try:
-                    pr, _ = github.send(repo, f"{prefix}/pulls/{number}")
-                except HTTPError as error:
-                    if kind == "comment" and error.code == 404:
-                        error.close()
-                        continue
-                    raise
+            try:
+                number, target_kind, sha = resolve_target(github, repo, kind, item)
+            except HTTPError as error:
+                if kind == "comment" and error.code == 404:
+                    error.close()
+                    continue
+                raise
             with database(path) as db:
                 db.execute("""
-                    INSERT OR IGNORE INTO jobs (key, repo, pr, sha, source, command)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (key, repo, pr["number"], pr["head"]["sha"], item["html_url"], command))
+                    INSERT OR IGNORE INTO jobs (key, repo, target_number, target_kind, sha, source, command)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (key, repo, number, target_kind, sha, item["html_url"], command))
     with database(path) as db:
         db.execute("UPDATE cursors SET since = ? WHERE repo = ?", (scan_start, repo))
 
@@ -273,7 +289,11 @@ def execute(job, profiles, mention):
     profile = profiles.get(name)
     if not profile:
         return f"Profile `{name}` is unavailable in this repository."
-    payload = {field: job[field] for field in ("key", "repo", "pr", "sha", "source")}
+    payload = {field: job[field] for field in ("key", "repo", "source")}
+    if job["target_kind"] == "pr":
+        payload.update(pr=job["target_number"], sha=job["sha"])
+    else:
+        payload.update(issue=job["target_number"], pr=None, sha=None)
     payload.update(profile=name, request=request)
     try:
         with tempfile.TemporaryFile() as output:
@@ -309,8 +329,11 @@ def execute(job, profiles, mention):
 def publish(github, job, result=None):
     repo = job["repo"]
     marker = f"{REPLY_MARKER}{job['key']} -->"
-    body = f"{marker}\n[Request]({job['source']}) · Commit `{job['sha']}`\n\n{result or 'Queued.'}"
-    path = f"/repos/{repo}/issues/{job['pr']}/comments"
+    context = f"[Request]({job['source']})"
+    if job["sha"]:
+        context += f" · Commit `{job['sha']}`"
+    body = f"{marker}\n{context}\n\n{result or 'Queued.'}"
+    path = f"/repos/{repo}/issues/{job['target_number']}/comments"
     if job["reply"] is not None:
         try:
             github.send(repo, f"/repos/{repo}/issues/comments/{job['reply']}", "PATCH", {"body": body})
@@ -390,7 +413,7 @@ def main():
             github.send(repo, f"/repos/{repo}/pulls?per_page=1")
             github.send(repo, f"/repos/{repo}/issues/comments?per_page=1")
             github.send(repo, f"/repos/{repo}/pulls/comments?per_page=1")
-            LOG.info("Can read pull requests in %s as %s", repo, login)
+            LOG.info("Can read pull requests and repository comments in %s as %s", repo, login)
         return
     if args.state is None:
         parser.error("--state is required unless --check is used")
@@ -422,7 +445,7 @@ def main():
                     try:
                         poll_repo(github, args.state, repo, repo_config, mention)
                         if repo not in watching:
-                            LOG.info("Watching PRs in %s as %s", repo, github.login(repo))
+                            LOG.info("Watching PRs and issue comments in %s as %s", repo, github.login(repo))
                             watching.add(repo)
                     except (OSError, ValueError, KeyError) as error:
                         LOG.warning("Polling %s: %s", repo, error)
