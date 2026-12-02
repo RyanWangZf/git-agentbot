@@ -1,0 +1,19 @@
+[github]
+app_id = "REPLACE_WITH_APP_ID"
+private_key = "/etc/agentbot/github-app.pem"
+
+[worker]
+mention = "@agentbot"
+poll_seconds = 60
+
+# Add one section per repository. The GitHub App must be installed on each.
+[repositories."RyanWangZf/UltraMAS"]
+allow_users = ["RyanWangZf"]
+
+# Uncomment after provisioning the corresponding operator-owned launcher.
+# [repositories."RyanWangZf/UltraMAS".profiles.cpu-smoke]
+# command = ["/opt/agentbot-launchers/ultramas-cpu-smoke"]
+# timeout_seconds = 900
+
+# [repositories."another-owner/another-repo"]
+# allow_users = ["another-owner"]

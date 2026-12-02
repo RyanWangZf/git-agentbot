@@ -1,0 +1,22 @@
+[Unit]
+Description=Agentbot GitHub pull request worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=agentbot
+Group=agentbot
+StateDirectory=agentbot
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/agentbot
+ExecStart=/usr/bin/env python3 /opt/agentbot/agentbot.py --config /etc/agentbot/config.toml --state /var/lib/agentbot/jobs.db
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

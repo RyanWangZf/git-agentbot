@@ -58,4 +58,3 @@ For UltraMAS, the CPU launcher can delegate to a job that runs `python -m ultram
 Agentbot polls every 60 seconds by default. It checks newly opened PR descriptions, new PR Conversation comments, and new inline diff comments. Start a line with the exact trigger followed by a command. It accepts configured GitHub users and posts each response on the PR's Conversation tab with a link back to the request.
 
 The SQLite database at `/var/lib/agentbot/jobs.db` keeps cursors, requests and replies across restarts. Execution is serial per host and polling continues during a job. After an interrupted execution, Agentbot reports the interruption so you can check the scheduler before submitting again. Keep one active poller per target repository. To move the same deployment, stop the old service, copy the database and credentials through your normal migration channel, and start the new service with the same configuration. A fresh deployment begins with new activity.
-

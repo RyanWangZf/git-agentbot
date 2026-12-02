@@ -1,0 +1,151 @@
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+import agentbot
+
+
+BASE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.items = {}
+        self.replies = []
+        self.bot_login = "installed-app[bot]"
+        self.repo = []
+
+    def pages(self, repo, path, **query):
+        if path.endswith("/issues/7/comments"):
+            return iter(self.replies)
+        return iter(self.items.get((repo, path.split(f"/repos/{repo}")[1]), []))
+
+    def send(self, repo, path, method="GET", data=None):
+        if method == "GET":
+            if path.endswith("/pulls/7"):
+                return {"number": 7, "head": {"sha": "a" * 40}}, ""
+            raise HTTPError(path, 404, "missing", None, io.BytesIO())
+        self.repo.append(repo)
+        if method == "POST":
+            reply = {"id": 100 + len(self.replies), "user": {"login": self.bot_login}, **data}
+            self.replies.append(reply)
+            return reply, ""
+        comment_id = int(path.rsplit("/", 1)[1])
+        reply = next(row for row in self.replies if row["id"] == comment_id)
+        reply.update(data)
+        return reply, ""
+
+
+def event(number, body="@agentbot ping", age=0, login="maintainer", kind="User"):
+    return {
+        "id": number,
+        "user": {"login": login, "type": kind},
+        "body": body,
+        "created_at": agentbot.timestamp(BASE + timedelta(seconds=age)),
+        "number": 7,
+        "head": {"sha": "a" * 40},
+        "issue_url": "https://api.github.com/repos/owner/target/issues/7",
+        "pull_request_url": "https://api.github.com/repos/owner/target/pulls/7",
+        "html_url": "https://github.com/owner/target/pull/7",
+    }
+
+
+class AgentbotTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.state = Path(directory) / "jobs.db"
+        self.github = FakeGitHub()
+        self.repo = "owner/target"
+        self.settings = {"allow_users": ["Maintainer"]}
+        agentbot.initialize(self.state)
+
+    def jobs(self):
+        with agentbot.database(self.state) as db:
+            return db.execute("SELECT * FROM jobs ORDER BY rowid").fetchall()
+
+    def poll(self, second=0, repo=None, settings=None):
+        with patch("agentbot.now", return_value=BASE + timedelta(seconds=second)):
+            agentbot.poll_repo(self.github, self.state, repo or self.repo, settings or self.settings, "@agentbot")
+
+    def test_monitor_repository_sources_and_deduplicate_across_polls(self):
+        self.github.items[(self.repo, "/pulls")] = [event(1)]
+        self.github.items[(self.repo, "/issues/comments")] = [
+            event(1), event(2, age=-1), event(3, login="outsider"),
+            event(4, login="maintainer", kind="Bot"), event(5, body="@agentbot-else ping"),
+            {**event(6), "issue_url": "https://api.github.com/repos/owner/target/issues/8"},
+        ]
+        self.github.items[(self.repo, "/pulls/comments")] = [event(1)]
+        self.poll()
+        self.poll(60)
+        keys = [row["key"] for row in self.jobs()]
+        self.assertEqual(keys, [f"{self.repo}:{kind}:1" for kind in ("pr", "comment", "review-comment")])
+
+    def test_added_repository_starts_its_own_cursor_and_allowlist(self):
+        other = "different-owner/repo"
+        self.github.items[(self.repo, "/pulls")] = [event(1)]
+        self.github.items[(other, "/pulls")] = [event(1, age=80, login="another")]
+        self.poll()
+        self.poll(70, repo=other, settings={"allow_users": ["another"]})
+        self.poll(140, repo=other, settings={"allow_users": ["another"]})
+        self.assertEqual([row["repo"] for row in self.jobs()], [self.repo, other])
+
+    def test_queued_reply_is_reused_and_updated(self):
+        self.github.items[(self.repo, "/pulls")] = [event(1)]
+        self.poll()
+        repos = {self.repo: self.settings}
+        receipt = agentbot.publish(self.github, self.jobs()[0])
+        agentbot.publish_updates(self.github, self.state, repos)
+        self.assertEqual(len(self.github.replies), 1)
+        self.assertEqual(self.jobs()[0]["reply"], receipt)
+        stop = threading.Event()
+        with patch("agentbot.execute", side_effect=lambda *args: stop.set() or "Pong."):
+            agentbot.run_jobs(self.state, {"repositories": repos}, "@agentbot", stop)
+        agentbot.publish_updates(self.github, self.state, repos)
+        self.assertEqual(len(self.github.replies), 1)
+        self.assertTrue(self.github.replies[0]["body"].endswith("Pong."))
+        self.assertEqual(self.jobs()[0]["published"], 1)
+
+    def test_restart_reports_interrupted_job(self):
+        self.github.items[(self.repo, "/pulls")] = [event(1)]
+        self.poll()
+        with agentbot.database(self.state) as db:
+            db.execute("UPDATE jobs SET state = 'running'")
+        agentbot.initialize(self.state)
+        self.assertEqual(self.jobs()[0]["state"], "done")
+        self.assertIn("stopped during execution", self.jobs()[0]["result"])
+
+    def test_launcher_gets_question_as_data(self):
+        self.github.items[(self.repo, "/pulls")] = [event(1, body="@agentbot ask echo $(whoami)")]
+        self.poll()
+        profiles = {"ask": {"command": [sys.executable, "-c",
+                                        "import json,sys; print(json.dumps(json.load(sys.stdin)))"]}}
+        result = agentbot.execute(self.jobs()[0], profiles, "@agentbot")
+        payload = json.loads(result.split("\n\n", 1)[1])
+        self.assertEqual(payload["request"], "echo $(whoami)")
+        self.assertEqual(payload["repo"], self.repo)
+        self.assertEqual(payload["sha"], "a" * 40)
+
+    def test_installation_token_is_scoped_to_target_repo(self):
+        github = agentbot.GitHub({"app_id": "42"})
+        expires = agentbot.timestamp(agentbot.now() + timedelta(hours=1))
+        github.app_token = Mock(return_value="app-jwt")
+        github.request = Mock(side_effect=[
+            ({"slug": "test-app"}, ""), ({"id": 77}, ""),
+            ({"token": "installation-token", "expires_at": expires}, ""),
+        ])
+        self.assertEqual(github.token(self.repo), "installation-token")
+        self.assertEqual(github.token(self.repo), "installation-token")
+        github.request.assert_called_with("/app/installations/77/access_tokens", "app-jwt", "POST", {
+            "repositories": ["target"], "permissions": {"pull_requests": "write"},
+        })
+
+
+if __name__ == "__main__":
+    unittest.main()
