@@ -16,6 +16,7 @@ import time
 import tomllib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -100,8 +101,9 @@ class GitHub:
         claims = {"iat": issued - 60, "exp": issued + 480, "iss": str(self.app["app_id"])}
         unsigned = jwt_field(b'{"alg":"RS256","typ":"JWT"}') + b"." + jwt_field(json.dumps(claims).encode())
         signature = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", self.app["private_key"]],
+            [self.app.get("openssl", "openssl"), "dgst", "-sha256", "-sign", self.app["private_key"]],
             input=unsigned, capture_output=True, check=True, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         ).stdout
         return (unsigned + b"." + jwt_field(signature)).decode("ascii")
 
@@ -347,9 +349,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--state", type=Path)
+    parser.add_argument("--log", type=Path, help="Write to a rotating log file")
     parser.add_argument("--check", action="store_true", help="Check config, installation and repository access")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.log:
+        handler = RotatingFileHandler(args.log, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    else:
+        handler = logging.StreamHandler()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[handler])
     config = load_config(args.config)
     github = GitHub(config["github"])
     if args.check:
@@ -369,6 +376,7 @@ def main():
     runner = threading.Thread(target=run_jobs, args=(args.state, config, mention, stop), daemon=True)
     runner.start()
     next_poll = 0
+    watching = set()
     config_mtime = args.config.stat().st_mtime_ns
     try:
         while runner.is_alive():
@@ -386,6 +394,9 @@ def main():
                 for repo, repo_config in config["repositories"].items():
                     try:
                         poll_repo(github, args.state, repo, repo_config, mention)
+                        if repo not in watching:
+                            LOG.info("Watching PRs in %s", repo)
+                            watching.add(repo)
                     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                         LOG.warning("Polling %s: %s", repo, error)
                 next_poll = time.monotonic() + interval
@@ -397,4 +408,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        LOG.exception("Agentbot stopped")
+        raise SystemExit(1)

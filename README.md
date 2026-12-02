@@ -1,8 +1,8 @@
 # Git Agentbot
 
-Run one Agentbot service on an always-on Linux host and connect it to one or more GitHub repositories. A GitHub user can request work from any device. Each repository has its own allowed users and job profiles. Target repositories do not need a workflow file or source changes.
+Run one Agentbot worker on an always-on Windows or Linux host and connect it to one or more GitHub repositories. A GitHub user can request work from any device. Each repository has its own allowed users and job profiles. Target repositories do not need a workflow file or source changes.
 
-## Install on a host
+## Install on Linux
 
 Use Linux with systemd, Python 3.11+, OpenSSL and HTTPS access to GitHub.
 
@@ -19,6 +19,16 @@ Use Linux with systemd, Python 3.11+, OpenSSL and HTTPS access to GitHub.
 
 The installer checks app authentication, the repository installation and access to the three source endpoints before enabling the service. To choose a different prefix at install, use `sudo AGENTBOT_MENTION=@mybot bash deploy.sh install ...`.
 
+## Install on Windows
+
+Use Windows PowerShell or PowerShell 7, Python 3.11+ and OpenSSL. The script can use OpenSSL included with Git for Windows. Supply `-OpenSsl` if it is installed elsewhere.
+
+```powershell
+.\deploy.ps1 -AppId APP_ID -PrivateKey C:\path\to\github-app.pem -Repository RyanWangZf/UltraMAS -AllowedUser RyanWangZf
+```
+
+The `GitAgentbot` scheduled task starts immediately and whenever the current Windows user logs in. Keep the host awake and the Windows session signed in for polling. Settings, state, the key and the rotating log live under `%LOCALAPPDATA%\GitAgentbot`. Run the command with `-Check` to verify GitHub access without registering a task. Wait until the log shows `Watching PRs in RyanWangZf/UltraMAS` before sending `@agentbot ping`.
+
 ## Connect another repository
 
 Add the new repository to the GitHub App installation on GitHub, or install the same App under the new repository's owner when the App is available to that account. Then run this from the deployment checkout:
@@ -29,6 +39,8 @@ sudo bash deploy.sh check
 ```
 
 The service reloads repository settings while it runs. Each repository starts listening for new activity on its first scan. Configure the App's distribution or use a separate App on hosts that manage repositories under another owner's control.
+
+On Windows, add the new repository and its `allow_users` list to `%LOCALAPPDATA%\GitAgentbot\config.toml` after selecting the repository in the GitHub App installation.
 
 ## Configure work
 
