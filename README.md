@@ -60,7 +60,9 @@ The installer enables and starts `git-agentbot.service`. Settings and state live
 
 Keep the deployment machine awake. Keep the OS user signed in on Windows and macOS. Wait for `Watching PRs and issue comments in OWNER/REPO` in the worker log. From another machine, post `@agentbot ping` as a new comment on an issue or a PR using an allowed GitHub account. A new PR can also include the command on its own line in the description. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account used by the worker can also send requests.
 
-For work requests, write the task after the mention. For example, `@agentbot run a smoke test and tell me what passed`. Agentbot uses a checkout under the worker's local `workspaces` directory for each request. PR requests use the triggering commit, and issue requests use the default branch as fetched at execution time. Codex works in the checkout with a workspace-write sandbox and posts its final response on GitHub. Workspaces and artifacts stay on the deployment machine.
+For work requests, write the task after the mention. For example, `@agentbot run a smoke test and tell me what passed`. Agentbot updates the queued reply to **Running** when the worker starts, then shows the current checkout or Codex stage on the same reply. Quick tasks may go directly to the final result. The final reply leads with the outcome of the requested work, then lists key results and local artifact paths where useful.
+
+Agentbot uses a checkout under the worker's local `workspaces` directory for each request. PR requests use the triggering commit, and issue requests use the default branch as fetched at execution time. Codex works in the checkout with a workspace-write sandbox. Workspaces and artifacts stay on the deployment machine.
 
 ## Connect another repository
 

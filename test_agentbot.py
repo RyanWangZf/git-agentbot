@@ -119,6 +119,51 @@ class AgentbotTests(unittest.TestCase):
         self.assertTrue(self.github.replies[0]["body"].endswith("Pong."))
         self.assertEqual(self.jobs()[0]["published"], 1)
 
+    def test_running_stages_and_final_result_update_the_queued_reply(self):
+        self.github.items[(self.repo, "/issues/comments")] = [event(1, body="@agentbot Run the smoke test")]
+        self.poll()
+        repos = {self.repo: self.settings}
+        agentbot.publish_updates(self.github, self.state, repos)
+        self.assertTrue(self.github.replies[0]["body"].endswith("Queued."))
+        stop = threading.Event()
+
+        def complete(job, *args):
+            agentbot.publish_updates(self.github, self.state, repos)
+            self.assertTrue(self.github.replies[0]["body"].endswith("**Running.** Work has started on the deployment host."))
+            agentbot.update_progress(self.state, job["key"], "Codex is working in the checkout.")
+            agentbot.publish_updates(self.github, self.state, repos)
+            self.assertTrue(self.github.replies[0]["body"].endswith("**Running.** Codex is working in the checkout."))
+            stop.set()
+            return "**Blocked.** The test requires macOS."
+
+        with patch("agentbot.execute", side_effect=complete):
+            agentbot.run_jobs(self.state, {"repositories": repos}, "@agentbot", stop)
+        agentbot.publish_updates(self.github, self.state, repos)
+        self.assertEqual(len(self.github.replies), 1)
+        self.assertTrue(self.github.replies[0]["body"].endswith("**Blocked.** The test requires macOS."))
+        self.assertEqual(self.jobs()[0]["published"], 1)
+
+    def test_final_result_stays_pending_if_it_finishes_during_progress_publish(self):
+        self.github.items[(self.repo, "/issues/comments")] = [event(1)]
+        self.poll()
+        repos = {self.repo: self.settings}
+        agentbot.publish_updates(self.github, self.state, repos)
+        with agentbot.database(self.state) as db:
+            db.execute("UPDATE jobs SET state = 'running', progress = 'Starting.', published = 0")
+        send = self.github.send
+
+        def finish_while_sending(*args, **kwargs):
+            with agentbot.database(self.state) as db:
+                db.execute("UPDATE jobs SET state = 'done', progress = NULL, result = 'Pong.', published = 0")
+            return send(*args, **kwargs)
+
+        with patch.object(self.github, "send", side_effect=finish_while_sending):
+            agentbot.publish_updates(self.github, self.state, repos)
+        self.assertEqual(self.jobs()[0]["published"], 0)
+        agentbot.publish_updates(self.github, self.state, repos)
+        self.assertTrue(self.github.replies[0]["body"].endswith("Pong."))
+        self.assertEqual(self.jobs()[0]["published"], 1)
+
     def test_issue_comment_queues_and_updates_the_same_reply(self):
         issue_comment = {
             **event(2, age=30),
@@ -217,6 +262,7 @@ class AgentbotTests(unittest.TestCase):
         job = self.jobs()[0]
         github = Mock()
         github.token.return_value = "fixture_token"
+        progress = Mock()
 
         def run(command, data, timeout, output, **options):
             if command[0] == "fake-codex":
@@ -226,16 +272,22 @@ class AgentbotTests(unittest.TestCase):
 
         with patch("agentbot.shutil.which", side_effect=lambda name: "fake-" + name):
             with patch("agentbot.run_process", side_effect=run) as runner:
-                result = agentbot.run_codex(job, job["command"], github=github, state_dir=self.state.parent)
+                result = agentbot.run_codex(
+                    job, job["command"], github=github, state_dir=self.state.parent, progress=progress,
+                )
         fetch = runner.call_args_list[1]
         codex = runner.call_args_list[3]
         self.assertEqual(result, "Smoke test completed.")
         self.assertEqual(fetch.args[0][-1], "a" * 40)
         self.assertIn("AGENTBOT_FETCH_AUTH", fetch.kwargs["env"])
         self.assertIn(b"run a smoke test", codex.args[1])
+        self.assertIn(b"Lead with the outcome of the requested work", codex.args[1])
+        self.assertIn(b"at most three short bullets", codex.args[1])
         self.assertEqual(codex.kwargs["cwd"].name, "repo")
         self.assertIn("workspace-write", codex.args[0])
         self.assertNotIn("AGENTBOT_FETCH_AUTH", codex.kwargs["env"])
+        self.assertEqual([args.args[1] for args in progress.call_args_list],
+                         ["Preparing the repository checkout.", "Codex is working in the checkout."])
 
     def test_token_selected_per_repo_and_reloaded_after_rotation(self):
         default = self.state.parent / "github-token"

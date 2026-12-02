@@ -190,7 +190,7 @@ def initialize(path):
                 key TEXT PRIMARY KEY, repo TEXT NOT NULL, target_number INTEGER NOT NULL,
                 target_kind TEXT NOT NULL DEFAULT 'pr',
                 sha TEXT NOT NULL, source TEXT NOT NULL, command TEXT NOT NULL,
-                state TEXT NOT NULL DEFAULT 'pending', result TEXT, reply INTEGER,
+                state TEXT NOT NULL DEFAULT 'pending', progress TEXT, result TEXT, reply INTEGER,
                 published INTEGER NOT NULL DEFAULT 0
             );
         """)
@@ -200,9 +200,11 @@ def initialize(path):
             db.execute("ALTER TABLE jobs RENAME COLUMN pr TO target_number")
         if "target_kind" not in columns:
             db.execute("ALTER TABLE jobs ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'pr'")
+        if "progress" not in columns:
+            db.execute("ALTER TABLE jobs ADD COLUMN progress TEXT")
         db.execute("""
-            UPDATE jobs SET state = 'done', result = ?, published = 0 WHERE state = 'running'
-        """, ("Worker stopped during execution. Check the launcher before resubmitting.",))
+            UPDATE jobs SET state = 'done', progress = NULL, result = ?, published = 0 WHERE state = 'running'
+        """, ("**Interrupted.** The worker stopped during execution. Check its local logs before resubmitting.",))
 
 
 def parse_request(item, mention, allowed_users):
@@ -313,12 +315,13 @@ def log_process_failure(job, operation, output):
     LOG.warning("%s for %s: %s", operation, job["key"], output.read().decode(errors="replace").strip())
 
 
-def run_codex(job, request, *, github, state_dir):
+def run_codex(job, request, *, github, state_dir, progress):
     git, codex = shutil.which("git"), shutil.which("codex")
     if not git or not codex:
-        return "The deployment host needs Git and the Codex CLI on its PATH to run this request."
+        return "**Blocked.** The deployment host needs Git and the Codex CLI on its PATH."
     workspaces = state_dir / "workspaces"
     try:
+        progress(job["key"], "Preparing the repository checkout.")
         workspaces.mkdir(mode=0o700, exist_ok=True)
         job_dir = Path(tempfile.mkdtemp(prefix="request-", dir=workspaces))
         checkout = job_dir / "repo"
@@ -354,18 +357,24 @@ def run_codex(job, request, *, github, state_dir):
                 )
             if status:
                 log_process_failure(job, "Could not prepare checkout", output)
-                return "The worker could not prepare a checkout for this request. See its local log."
+                return "**Blocked.** The worker could not prepare the checkout. See its local log."
 
         context = f"{job['target_kind']} #{job['target_number']} in {repo}"
         prompt = (
             f"Work in the current repository checkout for this GitHub request on {context}.\n"
             "Carry out the user's request there using tools available in the sandbox. "
-            "Keep artifacts in this checkout and summarize what ran, what passed or failed, "
-            "and any blockers. The final response will be posted to GitHub. "
+            "Keep artifacts in this checkout. The final response will be posted to GitHub. "
+            "Lead with the outcome of the requested work in a short sentence, using a bold status "
+            "such as **Passed**, **Failed**, **Blocked**, or **Completed**. Give the most important "
+            "result or blocker first. Follow with at most three short bullets for significant "
+            "checks, numbers, or fallback results. A successful fallback does not change the "
+            "outcome of the requested work. Use a final Artifacts line with checkout-relative paths "
+            "when useful. Omit routine details and keep the reply concise. "
             "Do not include credentials, private host details, or unrelated local data.\n\n"
             f"User request:\n{request}"
         )
         answer = job_dir / "answer.md"
+        progress(job["key"], "Codex is working in the checkout.")
         with tempfile.TemporaryFile() as output:
             status = run_process(
                 [codex, "--ask-for-approval", "never", "exec", "--sandbox", "workspace-write",
@@ -374,7 +383,7 @@ def run_codex(job, request, *, github, state_dir):
             )
             if status:
                 log_process_failure(job, "Codex failed", output)
-                return f"Codex exited with status {status}. See the worker's local log."
+                return f"**Failed.** Codex exited with status {status}. See the worker's local log."
         if answer.is_file():
             with answer.open("rb") as file:
                 body = file.read(12001)
@@ -383,12 +392,12 @@ def run_codex(job, request, *, github, state_dir):
                 result += "\n\n[Output truncated.]"
             if result:
                 return result
-        return "Codex finished without a final message. See the worker's local log."
+        return "**Failed.** Codex returned no final message. See the worker's local log."
     except subprocess.TimeoutExpired:
-        return "The local request reached its time limit. Check the worker's local log."
+        return "**Timed out.** The local request reached its time limit. See the worker's local log."
     except (OSError, ValueError) as error:
         LOG.warning("Local request %s failed: %s", job["key"], error)
-        return "The worker could not run this request. See its local log."
+        return "**Failed.** The worker could not run this request. See its local log."
 
 
 def execute(job, profiles, mention, chat):
@@ -464,23 +473,37 @@ def publish_updates(github, path, repos):
     with database(path) as db:
         jobs = db.execute("""
             SELECT * FROM jobs WHERE (state = 'pending' AND reply IS NULL)
-                OR (state = 'done' AND published = 0)
+                OR (state IN ('running', 'done') AND published = 0)
             ORDER BY rowid
         """).fetchall()
     for job in jobs:
         if job["repo"] not in repos:
             continue
         try:
-            reply = publish(github, job, job["result"])
+            body = job["result"]
+            if job["state"] == "running":
+                body = f"**Running.** {job['progress']}"
+            reply = publish(github, job, body)
             with database(path) as db:
-                db.execute("UPDATE jobs SET reply = ?, published = ? WHERE key = ?",
-                           (reply, int(job["state"] == "done"), job["key"]))
+                db.execute("""
+                    UPDATE jobs SET reply = ?,
+                        published = CASE WHEN state = ? AND progress IS ? THEN 1 ELSE 0 END
+                    WHERE key = ?
+                """, (reply, job["state"], job["progress"], job["key"]))
         except (OSError, ValueError, KeyError) as error:
             LOG.warning("Reply to %s: %s", job["key"], error)
 
 
+def update_progress(path, key, progress):
+    with database(path) as db:
+        db.execute("""
+            UPDATE jobs SET progress = ?, published = 0
+            WHERE key = ? AND state = 'running' AND progress IS NOT ?
+        """, (progress, key, progress))
+
+
 def run_jobs(path, config, mention, stop):
-    chat = partial(run_codex, github=GitHub(config), state_dir=path.parent)
+    chat = partial(run_codex, github=GitHub(config), state_dir=path.parent, progress=partial(update_progress, path))
     if shutil.which("git") and shutil.which("codex"):
         LOG.info("Git and Codex CLI are available for natural-language requests")
     while not stop.is_set():
@@ -496,10 +519,15 @@ def run_jobs(path, config, mention, stop):
             if repo is None:
                 continue
             with database(path) as db:
-                db.execute("UPDATE jobs SET state = 'running' WHERE key = ?", (job["key"],))
+                db.execute("""
+                    UPDATE jobs SET state = 'running', progress = 'Work has started on the deployment host.',
+                        published = 0 WHERE key = ?
+                """, (job["key"],))
             result = execute(job, repo.get("profiles", {}), mention, chat)
             with database(path) as db:
-                db.execute("UPDATE jobs SET result = ?, state = 'done' WHERE key = ?", (result, job["key"]))
+                db.execute("""
+                    UPDATE jobs SET result = ?, state = 'done', progress = NULL, published = 0 WHERE key = ?
+                """, (result, job["key"]))
         stop.wait(5)
 
 
