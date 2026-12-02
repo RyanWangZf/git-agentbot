@@ -1,50 +1,65 @@
 # Git Agentbot
 
-Run one Agentbot worker on an always-on Windows or Linux host and connect it to one or more GitHub repositories. A GitHub user can request work from any device. Each repository has its own allowed users and job profiles. Target repositories do not need a workflow file or source changes.
+Run Agentbot on a Windows or macOS machine and connect it to one or more GitHub repositories. You can send PR requests from any device. Replies appear under the GitHub account that owns the personal access token. Each repository has its own allowed users and job profiles.
 
-## Install on Linux
+## Prepare a GitHub personal access token
 
-Use Linux with systemd, Python 3.11+, OpenSSL and HTTPS access to GitHub.
+Create a fine-grained personal access token. For UltraMAS, set **Resource owner** to `RyanWangZf`, select **Only select repositories → UltraMAS**, and set **Repository permissions → Pull requests** to **Read and write**. Choose an expiration date. The installers accept the token through a hidden prompt or a private local file. [Creating a fine-grained token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token)
 
-1. Register a private GitHub App with **Pull requests: Read and write**. Turn off its webhook and install the App on the repositories you select. Download the private key and copy it to the deployment host through your normal credential channel. The App's registered name determines the reply author shown on GitHub. The configurable trigger text defaults to `@agentbot` and works even when the App has a different name. [Create a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) · [Install your own GitHub App](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app)
-2. Clone this repository on the host and install the service. Supply the App's numeric ID and one or more GitHub logins allowed to trigger the first repository.
+Clone this repository on the machine running the worker. Use Python 3.11 or newer.
 
-   ```bash
-   git clone https://github.com/RyanWangZf/git-agentbot.git
-   cd git-agentbot
-   sudo bash deploy.sh install APP_ID /path/to/github-app.pem RyanWangZf/UltraMAS RyanWangZf
-   ```
-
-3. Open a new PR with `@agentbot ping` on its own line, or post it as a new comment on an existing PR. Wait up to one poll interval for Agentbot to post a receipt on the PR. The receipt updates to `Pong.` and shows the associated commit. Use `sudo journalctl -u agentbot.service -f` to follow the service.
-
-The installer checks app authentication, the repository installation and access to the three source endpoints before enabling the service. To choose a different prefix at install, use `sudo AGENTBOT_MENTION=@mybot bash deploy.sh install ...`.
+```bash
+git clone https://github.com/RyanWangZf/git-agentbot.git
+cd git-agentbot
+```
 
 ## Install on Windows
 
-Use Windows PowerShell or PowerShell 7, Python 3.11+ and OpenSSL. The script can use OpenSSL included with Git for Windows. Supply `-OpenSsl` if it is installed elsewhere.
+Run from Windows PowerShell or PowerShell 7.
 
 ```powershell
-.\deploy.ps1 -AppId APP_ID -PrivateKey C:\path\to\github-app.pem -Repository RyanWangZf/UltraMAS -AllowedUser RyanWangZf
+.\deploy.ps1 -Repository RyanWangZf/UltraMAS -AllowedUser RyanWangZf
 ```
 
-The `GitAgentbot` scheduled task starts immediately and whenever the current Windows user logs in. Keep the host awake and the Windows session signed in for polling. Settings, state, the key and the rotating log live under `%LOCALAPPDATA%\GitAgentbot`. Run the command with `-Check` to verify GitHub access without registering a task. Wait until the log shows `Watching PRs in RyanWangZf/UltraMAS` before sending `@agentbot ping`.
+The `GitAgentbot` scheduled task starts immediately and at sign-in for the current Windows user. The installer restricts access to the settings and token under `%LOCALAPPDATA%\GitAgentbot`. Pass `-TokenFile C:\path\to\github-token` to use a local token file, `-Mention @mybot` to choose a prefix, or `-Check` to run credential and repository read checks only.
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\GitAgentbot\agentbot.log" -Wait
+```
+
+## Install on macOS
+
+Run from a logged-in macOS desktop session.
+
+```bash
+bash deploy-macos.sh RyanWangZf/UltraMAS RyanWangZf
+```
+
+The installer loads the `io.github.git-agentbot` LaunchAgent immediately and at login. Agentbot stores its settings, token and state in `~/Library/Application Support/GitAgentbot`. Set `AGENTBOT_TOKEN_FILE` to the path of a local token file, or set `AGENTBOT_MENTION=@mybot` to choose a prefix.
+
+```bash
+tail -f "$HOME/Library/Application Support/GitAgentbot/agentbot.log"
+```
+
+## Test from another machine
+
+Keep the deployment machine awake and its OS user signed in. Wait for `Watching PRs in RyanWangZf/UltraMAS` in the worker log. From another machine, create a PR with `@agentbot ping` on its own line or post it as a fresh PR comment using an allowed GitHub account. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account that owns the token can also send requests.
 
 ## Connect another repository
 
-Add the new repository to the GitHub App installation on GitHub, or install the same App under the new repository's owner when the App is available to that account. Then run this from the deployment checkout:
+Ensure your token covers the new repository and add a section to `config.toml`. The worker reloads repository settings while it runs.
 
-```bash
-sudo bash deploy.sh add-repo another-owner/another-repo maintainer-login
-sudo bash deploy.sh check
+```toml
+[repositories."another-owner/another-repo"]
+allow_users = ["maintainer-login"]
+token_file = "another-owner-token"
 ```
 
-The service reloads repository settings while it runs. Each repository starts listening for new activity on its first scan. Configure the App's distribution or use a separate App on hosts that manage repositories under another owner's control.
-
-On Windows, add the new repository and its `allow_users` list to `%LOCALAPPDATA%\GitAgentbot\config.toml` after selecting the repository in the GitHub App installation.
+Omit the repository's `token_file` to use the default PAT. Relative paths start in the folder containing the TOML file. Fine-grained PATs apply to one resource owner. GitHub also limits fine-grained PAT contributions to repositories where you are an outside collaborator. Check the target organization's token policy when onboarding one of these repositories. [Fine-grained token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations)
 
 ## Configure work
 
-Use `sudoedit /etc/agentbot/config.toml` to add repository-specific profiles:
+Add repository-specific profiles to the local `config.toml`.
 
 ```toml
 [repositories."RyanWangZf/UltraMAS".profiles.cpu-smoke]
@@ -63,10 +78,12 @@ timeout_seconds = 600
 
 The launcher is a host-owned executable. It reads one JSON object from stdin with `key` (request ID), `repo`, `pr`, `sha`, `source`, `profile` and `request` (question text or an empty string). It returns final Markdown on stdout and a success or failure exit status. Stderr goes to the service logs. Use `key` as an idempotency key when submitting jobs to a scheduler. Use `sha` to select the revision and include the actual validated revision and any job or artifact link in the final report.
 
-For UltraMAS, the CPU launcher can delegate to a job that runs `python -m ultramas --benchmark kernel_builder verify --profile mac-test --candidate baselines/vanilla`. A GPU or training launcher can submit to your existing executor and wait for its final result. An `ask` launcher can delegate to `codex exec` in a read-only sandbox with repository context. Provision launchers and their code, model and compute access on each execution host. Treat questions and PR code as input to that separate execution environment. The Agentbot service account holds the App signing key, so launcher executables should be trusted adapters that keep model sessions and PR code outside the service account. [UltraMAS CPU entry point](https://github.com/RyanWangZf/UltraMAS#installation) · [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+For UltraMAS, the CPU launcher can delegate to a job that runs `python -m ultramas --benchmark kernel_builder verify --profile mac-test --candidate baselines/vanilla`. A GPU or training launcher can submit to your existing executor and wait for its final result. An `ask` launcher can delegate to `codex exec` in a read-only sandbox with repository context. Use host-owned launchers as adapters to isolated runners for PR code and model sessions, and keep the PAT on the worker host. [UltraMAS CPU entry point](https://github.com/RyanWangZf/UltraMAS#installation) · [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 ## Operation
 
 Agentbot polls every 60 seconds by default. It checks newly opened PR descriptions, new PR Conversation comments, and new inline diff comments. Start a line with the exact trigger followed by a command. It accepts configured GitHub users and posts each response on the PR's Conversation tab with a link back to the request.
 
-The SQLite database at `/var/lib/agentbot/jobs.db` keeps cursors, requests and replies across restarts. Execution is serial per host and polling continues during a job. After an interrupted execution, Agentbot reports the interruption so you can check the scheduler before submitting again. Keep one active poller per target repository. To move the same deployment, stop the old service, copy the database and credentials through your normal migration channel, and start the new service with the same configuration. A fresh deployment begins with new activity.
+The local `jobs.db` keeps cursors, requests and replies across restarts. Execution is serial per host and polling continues during a job. After an interrupted execution, Agentbot reports the interruption so you can check the scheduler before submitting again. Keep one active poller per target repository. A fresh deployment begins with new activity.
+
+An existing Linux systemd deployment can use `sudo bash deploy.sh install /path/to/github-token OWNER/REPO USER` for a fresh instance. To switch an already installed worker to PAT, update its copy of `agentbot.py`, replace the credential settings in `config.toml` with `token_file`, and restart the worker. Retain `jobs.db` to keep the cursor and request history.

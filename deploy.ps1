@@ -1,13 +1,6 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('^[0-9]+$')]
-    [string] $AppId,
-
-    [Parameter(Mandatory)]
-    [string] $PrivateKey,
-
-    [Parameter(Mandatory)]
     [ValidatePattern('^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')]
     [string] $Repository,
 
@@ -18,7 +11,7 @@ param(
     [ValidatePattern('^@[A-Za-z0-9_-]+$')]
     [string] $Mention = '@agentbot',
 
-    [string] $OpenSsl,
+    [string] $TokenFile,
 
     [switch] $Check
 )
@@ -33,29 +26,11 @@ $source = Join-Path $PSScriptRoot 'agentbot.py'
 $installDir = Join-Path $env:LOCALAPPDATA 'GitAgentbot'
 $appPath = Join-Path $installDir 'agentbot.py'
 $configPath = Join-Path $installDir 'config.toml'
-$keyPath = Join-Path $installDir 'github-app.pem'
+$tokenPath = Join-Path $installDir 'github-token'
 $statePath = Join-Path $installDir 'jobs.db'
 $logPath = Join-Path $installDir 'agentbot.log'
 $taskName = 'GitAgentbot'
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent()
-
-if (-not $OpenSsl) {
-    $opensslCommand = Get-Command openssl.exe -ErrorAction SilentlyContinue
-    if ($opensslCommand) {
-        $OpenSsl = $opensslCommand.Source
-    } else {
-        $gitCommand = Get-Command git.exe -ErrorAction SilentlyContinue
-        if ($gitCommand) {
-            $gitBin = Split-Path -Parent $gitCommand.Source
-            $OpenSsl = Join-Path (Split-Path -Parent $gitBin) 'usr\bin\openssl.exe'
-        }
-    }
-}
-if (-not $OpenSsl -or -not (Test-Path -LiteralPath $OpenSsl -PathType Leaf)) {
-    throw 'Pass -OpenSsl with the path to openssl.exe.'
-}
-$OpenSsl = (Resolve-Path -LiteralPath $OpenSsl).ProviderPath
-$privateKeySource = (Resolve-Path -LiteralPath $PrivateKey).ProviderPath
 
 $pythonLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
 $probe = 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)'
@@ -69,12 +44,10 @@ if ($LASTEXITCODE -ne 0 -or -not $python) {
     throw 'Python 3.11 or newer is required.'
 }
 
-function Write-AgentbotConfig([string] $Path, [string] $KeyFile) {
+function Write-AgentbotConfig([string] $Path, [string] $CredentialFile) {
     $config = @"
 [github]
-app_id = "$AppId"
-private_key = $(ConvertTo-Json -InputObject $KeyFile -Compress)
-openssl = $(ConvertTo-Json -InputObject $OpenSsl -Compress)
+token_file = $(ConvertTo-Json -InputObject $CredentialFile -Compress)
 
 [worker]
 mention = "$Mention"
@@ -93,23 +66,12 @@ function Test-AgentbotConfig([string] $Path) {
     }
 }
 
-if ($Check) {
-    $tempConfig = [IO.Path]::GetTempFileName()
-    try {
-        Write-AgentbotConfig $tempConfig $privateKeySource
-        Test-AgentbotConfig $tempConfig
-    } finally {
-        Remove-Item -LiteralPath $tempConfig
-    }
-    return
-}
-
-if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+if (-not $Check -and (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
     throw "Task $taskName already exists. To change repository settings, edit $configPath."
 }
 
 $pythonw = Join-Path (Split-Path -Parent $python) 'pythonw.exe'
-if (-not (Test-Path -LiteralPath $pythonw -PathType Leaf)) {
+if (-not $Check -and -not (Test-Path -LiteralPath $pythonw -PathType Leaf)) {
     throw 'pythonw.exe is required to run Agentbot as a hidden scheduled task.'
 }
 
@@ -125,21 +87,38 @@ foreach ($sid in @($owner.User, $systemSid)) {
 }
 Set-Acl -LiteralPath $installDir -AclObject $acl
 
-$tempConfig = Join-Path $installDir 'config.check.toml'
+$stagingId = [Guid]::NewGuid().ToString('N')
+$tempConfig = Join-Path $installDir "config-$stagingId.toml"
+$tempToken = Join-Path $installDir "github-$stagingId-token"
 try {
-    Write-AgentbotConfig $tempConfig $privateKeySource
+    if ($TokenFile) {
+        $resolvedToken = (Resolve-Path -LiteralPath $TokenFile).ProviderPath
+        Copy-Item -LiteralPath $resolvedToken -Destination $tempToken
+    } else {
+        $secret = Read-Host 'GitHub personal access token' -AsSecureString
+        $buffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
+        try {
+            [IO.File]::WriteAllText($tempToken, [Runtime.InteropServices.Marshal]::PtrToStringBSTR($buffer))
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($buffer)
+            $secret.Dispose()
+        }
+    }
+    Write-AgentbotConfig $tempConfig $tempToken
     Test-AgentbotConfig $tempConfig
+    if ($Check) {
+        return
+    }
+    Copy-Item -LiteralPath $source -Destination $appPath -Force
+    Copy-Item -LiteralPath $tempToken -Destination $tokenPath -Force
+    Write-AgentbotConfig $configPath 'github-token'
 } finally {
-    if (Test-Path -LiteralPath $tempConfig) {
-        Remove-Item -LiteralPath $tempConfig
+    foreach ($path in @($tempConfig, $tempToken)) {
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path
+        }
     }
 }
-
-Copy-Item -LiteralPath $source -Destination $appPath -Force
-if ($privateKeySource -ne $keyPath) {
-    Copy-Item -LiteralPath $privateKeySource -Destination $keyPath -Force
-}
-Write-AgentbotConfig $configPath $keyPath
 
 $arguments = '"{0}" --config "{1}" --state "{2}" --log "{3}"' -f $appPath, $configPath, $statePath, $logPath
 $action = New-ScheduledTaskAction -Execute $pythonw -Argument $arguments -WorkingDirectory $installDir

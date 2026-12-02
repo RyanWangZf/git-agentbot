@@ -19,8 +19,11 @@ class FakeGitHub:
     def __init__(self):
         self.items = {}
         self.replies = []
-        self.bot_login = "installed-app[bot]"
+        self.account = "maintainer"
         self.repo = []
+
+    def login(self, repo):
+        return self.account
 
     def pages(self, repo, path, **query):
         if path.endswith("/issues/7/comments"):
@@ -34,7 +37,7 @@ class FakeGitHub:
             raise HTTPError(path, 404, "missing", None, io.BytesIO())
         self.repo.append(repo)
         if method == "POST":
-            reply = {"id": 100 + len(self.replies), "user": {"login": self.bot_login}, **data}
+            reply = {"id": 100 + len(self.replies), "user": {"login": self.account}, **data}
             self.replies.append(reply)
             return reply, ""
         comment_id = int(path.rsplit("/", 1)[1])
@@ -97,7 +100,7 @@ class AgentbotTests(unittest.TestCase):
         self.assertEqual([row["repo"] for row in self.jobs()], [self.repo, other])
 
     def test_queued_reply_is_reused_and_updated(self):
-        self.github.items[(self.repo, "/pulls")] = [event(1)]
+        self.github.items[(self.repo, "/issues/comments")] = [event(1)]
         self.poll()
         repos = {self.repo: self.settings}
         receipt = agentbot.publish(self.github, self.jobs()[0])
@@ -111,6 +114,17 @@ class AgentbotTests(unittest.TestCase):
         self.assertEqual(len(self.github.replies), 1)
         self.assertTrue(self.github.replies[0]["body"].endswith("Pong."))
         self.assertEqual(self.jobs()[0]["published"], 1)
+
+    def test_generated_reply_with_command_does_not_trigger_itself(self):
+        self.github.items[(self.repo, "/issues/comments")] = [event(1)]
+        self.poll()
+        agentbot.publish(self.github, self.jobs()[0], "@agentbot ping")
+        generated = self.github.replies[0]
+        self.github.items[(self.repo, "/issues/comments")].append(
+            event(generated["id"], body=generated["body"], age=30, login=self.github.account),
+        )
+        self.poll(60)
+        self.assertEqual(len(self.jobs()), 1)
 
     def test_restart_reports_interrupted_job(self):
         self.github.items[(self.repo, "/pulls")] = [event(1)]
@@ -132,19 +146,35 @@ class AgentbotTests(unittest.TestCase):
         self.assertEqual(payload["repo"], self.repo)
         self.assertEqual(payload["sha"], "a" * 40)
 
-    def test_installation_token_is_scoped_to_target_repo(self):
-        github = agentbot.GitHub({"app_id": "42"})
-        expires = agentbot.timestamp(agentbot.now() + timedelta(hours=1))
-        github.app_token = Mock(return_value="app-jwt")
+    def test_token_selected_per_repo_and_reloaded_after_rotation(self):
+        default = self.state.parent / "github-token"
+        default.write_text("fake_default", encoding="utf-8")
+        override = self.state.parent / "other-token"
+        override.write_text("fake_other", encoding="utf-8")
+        config_path = self.state.parent / "config.toml"
+        config_path.write_text("""
+[github]
+token_file = "github-token"
+[repositories."owner/target"]
+allow_users = ["maintainer"]
+[repositories."other/target"]
+allow_users = ["another"]
+token_file = "other-token"
+""", encoding="utf-8")
+        github = agentbot.GitHub(agentbot.load_config(config_path))
         github.request = Mock(side_effect=[
-            ({"slug": "test-app"}, ""), ({"id": 77}, ""),
-            ({"token": "installation-token", "expires_at": expires}, ""),
+            ({"login": "Maintainer"}, ""), ({"login": "Another"}, ""),
+            ({"login": "Another"}, ""), ([], ""),
         ])
-        self.assertEqual(github.token(self.repo), "installation-token")
-        self.assertEqual(github.token(self.repo), "installation-token")
-        github.request.assert_called_with("/app/installations/77/access_tokens", "app-jwt", "POST", {
-            "repositories": ["target"], "permissions": {"pull_requests": "write"},
-        })
+        self.assertEqual(github.login(self.repo), "maintainer")
+        self.assertEqual(github.login(self.repo), "maintainer")
+        self.assertEqual(github.login("other/target"), "another")
+        override.write_text("fake_rotated", encoding="utf-8")
+        self.assertEqual(github.login("other/target"), "another")
+        github.send("other/target", "/repos/other/target/pulls")
+        github.request.assert_any_call("/user", "fake_other")
+        github.request.assert_any_call("/user", "fake_rotated")
+        github.request.assert_called_with("/repos/other/target/pulls", "fake_rotated", "GET", None)
 
 
 if __name__ == "__main__":

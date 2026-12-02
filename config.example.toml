@@ -1,12 +1,11 @@
 [github]
-app_id = "REPLACE_WITH_APP_ID"
-private_key = "/etc/agentbot/github-app.pem"
+token_file = "github-token"
 
 [worker]
 mention = "@agentbot"
 poll_seconds = 60
 
-# Add one section per repository. The GitHub App must be installed on each.
+# Add one section per repository. Each repository must be covered by its token.
 [repositories."RyanWangZf/UltraMAS"]
 allow_users = ["RyanWangZf"]
 
@@ -17,3 +16,4 @@ allow_users = ["RyanWangZf"]
 
 # [repositories."another-owner/another-repo"]
 # allow_users = ["another-owner"]
+# token_file = "another-owner-token"

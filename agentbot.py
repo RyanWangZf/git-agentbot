@@ -2,7 +2,6 @@
 """Poll GitHub PRs and dispatch explicitly configured local job launchers."""
 
 import argparse
-import base64
 import json
 import logging
 import os
@@ -28,6 +27,7 @@ LOG = logging.getLogger("agentbot")
 OVERLAP = timedelta(minutes=5)
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+REPLY_MARKER = "<!-- agentbot:"
 
 
 def now():
@@ -41,9 +41,7 @@ def timestamp(value):
 def load_config(path):
     with path.open("rb") as file:
         config = tomllib.load(file)
-    github = config["github"]
-    if not str(github["app_id"]).isdigit() or not Path(github["private_key"]).is_file():
-        raise ValueError("Set github.app_id and provide a readable App private key file")
+    default_token = config.get("github", {}).get("token_file")
     settings = config.get("worker", {})
     mention = settings.get("mention", "@agentbot")
     if not re.fullmatch(r"@[A-Za-z0-9_-]+", mention):
@@ -59,6 +57,12 @@ def load_config(path):
             raise ValueError(f"Set owner/repo and a nonempty allow_users list for {repo}")
         if any(not isinstance(user, str) or not user.strip() for user in users):
             raise ValueError(f"Invalid GitHub login in allow_users for {repo}")
+        token_file = settings.get("token_file", default_token)
+        if not isinstance(token_file, str) or not token_file.strip():
+            raise ValueError(f"Set github.token_file or a repository token_file for {repo}")
+        settings["token_file"] = path.parent / Path(token_file).expanduser()
+        if not settings["token_file"].is_file():
+            raise ValueError(f"The personal access token file for {repo} does not exist")
         for name, profile in settings.get("profiles", {}).items():
             command = profile["command"]
             limit = profile.get("timeout_seconds", 900)
@@ -71,15 +75,10 @@ def load_config(path):
     return config
 
 
-def jwt_field(raw):
-    return base64.urlsafe_b64encode(raw).rstrip(b"=")
-
-
 class GitHub:
-    def __init__(self, app):
-        self.app = app
-        self.tokens = {}
-        self.bot_login = None
+    def __init__(self, config):
+        self.config = config
+        self.identities = {}
 
     @staticmethod
     def request(path, token, method="GET", data=None):
@@ -96,43 +95,26 @@ class GitHub:
         with urlopen(request, timeout=20) as response:
             return json.load(response), response.headers.get("Link", "")
 
-    def app_token(self):
-        issued = int(time.time())
-        claims = {"iat": issued - 60, "exp": issued + 480, "iss": str(self.app["app_id"])}
-        unsigned = jwt_field(b'{"alg":"RS256","typ":"JWT"}') + b"." + jwt_field(json.dumps(claims).encode())
-        signature = subprocess.run(
-            [self.app.get("openssl", "openssl"), "dgst", "-sha256", "-sign", self.app["private_key"]],
-            input=unsigned, capture_output=True, check=True, timeout=10,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        ).stdout
-        return (unsigned + b"." + jwt_field(signature)).decode("ascii")
-
     def token(self, repo):
-        saved = self.tokens.get(repo)
-        if saved and saved[1] > now() + timedelta(minutes=2):
-            return saved[0]
-        jwt = self.app_token()
-        if self.bot_login is None:
-            app, _ = self.request("/app", jwt)
-            self.bot_login = app["slug"].casefold() + "[bot]"
-        installation, _ = self.request(f"/repos/{repo}/installation", jwt)
-        data, _ = self.request(
-            f"/app/installations/{installation['id']}/access_tokens",
-            jwt, "POST", {
-                "repositories": [repo.split("/", 1)[1]],
-                "permissions": {"pull_requests": "write"},
-            },
-        )
-        self.tokens[repo] = data["token"], datetime.fromisoformat(data["expires_at"])
-        return data["token"]
+        token_file = self.config["repositories"][repo]["token_file"]
+        token = token_file.read_text(encoding="utf-8-sig").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+            raise ValueError(f"Expected one personal access token in the token file for {repo}")
+        return token
+
+    def login(self, repo):
+        token = self.token(repo)
+        token_file = self.config["repositories"][repo]["token_file"]
+        cached = self.identities.get(token_file)
+        if cached and cached[0] == token:
+            return cached[1]
+        data, _ = self.request("/user", token)
+        login = data["login"].casefold()
+        self.identities[token_file] = (token, login)
+        return login
 
     def send(self, repo, path, method="GET", data=None):
-        try:
-            return self.request(path, self.token(repo), method, data)
-        except HTTPError as error:
-            if error.code == 401:
-                self.tokens.pop(repo, None)
-            raise
+        return self.request(path, self.token(repo), method, data)
 
     def pages(self, repo, path, **query):
         path += "?" + urlencode({"per_page": 100, **query})
@@ -173,10 +155,13 @@ def initialize(path):
 
 
 def parse_request(item, mention, allowed_users):
+    body = item.get("body") or ""
+    if body.startswith(REPLY_MARKER):
+        return None
     user = item.get("user") or {}
     if user.get("type") != "User" or user.get("login", "").casefold() not in allowed_users:
         return None
-    for line in (item.get("body") or "").splitlines():
+    for line in body.splitlines():
         pieces = line.strip().split(maxsplit=1)
         if pieces and pieces[0].casefold() == mention.casefold():
             return pieces[1] if len(pieces) > 1 else "help"
@@ -284,7 +269,7 @@ def execute(job, profiles, mention):
 
 def publish(github, job, result=None):
     repo = job["repo"]
-    marker = f"<!-- agentbot:{job['key']} -->"
+    marker = f"{REPLY_MARKER}{job['key']} -->"
     body = f"{marker}\n[Request]({job['source']}) · Commit `{job['sha']}`\n\n{result or 'Queued.'}"
     path = f"/repos/{repo}/issues/{job['pr']}/comments"
     if job["reply"] is not None:
@@ -295,9 +280,10 @@ def publish(github, job, result=None):
             if error.code != 404:
                 raise
             error.close()
+    account = github.login(repo)
     for comment in github.pages(repo, path):
         user = (comment.get("user") or {}).get("login", "").casefold()
-        if user == github.bot_login and (comment.get("body") or "").startswith(marker):
+        if user == account and (comment.get("body") or "").startswith(marker):
             if result and comment["body"] != body:
                 github.send(repo, f"/repos/{repo}/issues/comments/{comment['id']}", "PATCH", {"body": body})
             return comment["id"]
@@ -320,7 +306,7 @@ def publish_updates(github, path, repos):
             with database(path) as db:
                 db.execute("UPDATE jobs SET reply = ?, published = ? WHERE key = ?",
                            (reply, int(job["state"] == "done"), job["key"]))
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, KeyError) as error:
             LOG.warning("Reply to %s: %s", job["key"], error)
 
 
@@ -350,7 +336,7 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--state", type=Path)
     parser.add_argument("--log", type=Path, help="Write to a rotating log file")
-    parser.add_argument("--check", action="store_true", help="Check config, installation and repository access")
+    parser.add_argument("--check", action="store_true", help="Check the personal token and repository read access")
     args = parser.parse_args()
     if args.log:
         handler = RotatingFileHandler(args.log, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
@@ -358,13 +344,14 @@ def main():
         handler = logging.StreamHandler()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[handler])
     config = load_config(args.config)
-    github = GitHub(config["github"])
+    github = GitHub(config)
     if args.check:
         for repo in config["repositories"]:
+            login = github.login(repo)
             github.send(repo, f"/repos/{repo}/pulls?per_page=1")
             github.send(repo, f"/repos/{repo}/issues/comments?per_page=1")
             github.send(repo, f"/repos/{repo}/pulls/comments?per_page=1")
-            LOG.info("Can authenticate and read pull requests: %s", repo)
+            LOG.info("Can read pull requests in %s as %s", repo, login)
         return
     if args.state is None:
         parser.error("--state is required unless --check is used")
@@ -397,7 +384,7 @@ def main():
                         if repo not in watching:
                             LOG.info("Watching PRs in %s", repo)
                             watching.add(repo)
-                    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                    except (OSError, ValueError, KeyError) as error:
                         LOG.warning("Polling %s: %s", repo, error)
                 next_poll = time.monotonic() + interval
             publish_updates(github, args.state, config["repositories"])

@@ -2,3 +2,5 @@ __pycache__/
 *.pem
 *.db*
 config.toml
+github-token
+*-token

@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
     cat <<'EOF'
 Usage:
-  sudo bash deploy.sh install APP_ID PRIVATE_KEY.pem OWNER/REPO USER [USER ...]
+  sudo bash deploy.sh install TOKEN_FILE OWNER/REPO USER [USER ...]
   sudo bash deploy.sh add-repo OWNER/REPO USER [USER ...]
   sudo bash deploy.sh check
 
@@ -25,10 +25,10 @@ fi
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 config_dir=/etc/agentbot
 config_file=$config_dir/config.toml
-key_file=$config_dir/github-app.pem
+token_file=$config_dir/github-token
 app_dir=/opt/agentbot
 
-for tool in python3 openssl systemctl runuser; do
+for tool in python3 systemctl runuser; do
     command -v "$tool" >/dev/null || { echo "Missing required command $tool" >&2; exit 1; }
 done
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
@@ -40,13 +40,12 @@ operation=$1
 shift
 case "$operation" in
     install)
-        [[ $# -ge 4 ]] || { usage >&2; exit 2; }
-        app_id=$1
-        key_source=$2
-        shift 2
+        [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+        token_source=$1
+        shift
         mention=${AGENTBOT_MENTION:-@agentbot}
-        [[ $app_id =~ ^[0-9]+$ && -r $key_source && $mention =~ ^@[A-Za-z0-9_-]+$ ]] || {
-            echo "Provide an App ID, a readable PEM file and a valid mention such as @agentbot." >&2
+        [[ -f $token_source && -r $token_source && $mention =~ ^@[A-Za-z0-9_-]+$ ]] || {
+            echo "Provide a readable personal access token file and a valid mention such as @agentbot." >&2
             exit 2
         }
         [[ ! -e $config_file ]] || { echo "Agentbot is already configured. Use add-repo." >&2; exit 1; }
@@ -82,16 +81,15 @@ if [[ $operation == install ]]; then
 fi
 
 staging=$(mktemp -d "$config_dir/.setup.XXXXXX")
-trap 'rm -f -- "$staging/config.toml" "$staging/github-app.pem"; rmdir -- "$staging"' EXIT
+trap 'rm -f -- "$staging/config.toml" "$staging/github-token"; rmdir -- "$staging"' EXIT
 chown root:agentbot "$staging"
 chmod 0750 "$staging"
 
 if [[ $operation == install ]]; then
-    install -m 0640 -o root -g agentbot -- "$key_source" "$staging/github-app.pem"
+    install -m 0640 -o root -g agentbot -- "$token_source" "$staging/github-token"
     cat > "$staging/config.toml" <<EOF
 [github]
-app_id = "$app_id"
-private_key = "$staging/github-app.pem"
+token_file = "$staging/github-token"
 
 [worker]
 mention = "$mention"
@@ -120,8 +118,8 @@ fi
 runuser -u agentbot -- python3 "$app_dir/agentbot.py" --config "$staging/config.toml" --check
 
 if [[ $operation == install ]]; then
-    install -m 0640 -o root -g agentbot "$staging/github-app.pem" "$key_file"
-    sed -i "s|^private_key = .*|private_key = \"$key_file\"|" "$staging/config.toml"
+    install -m 0640 -o root -g agentbot "$staging/github-token" "$token_file"
+    sed -i "s|^token_file = .*|token_file = \"$token_file\"|" "$staging/config.toml"
     chown root:agentbot "$staging/config.toml"
     install -m 0644 "$source_dir/agentbot.service" /etc/systemd/system/agentbot.service
 fi
