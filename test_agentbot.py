@@ -176,6 +176,24 @@ token_file = "other-token"
         github.request.assert_any_call("/user", "fake_rotated")
         github.request.assert_called_with("/repos/other/target/pulls", "fake_rotated", "GET", None)
 
+    def test_saved_gh_login_is_default_and_environment_tokens_are_ignored(self):
+        config_path = self.state.parent / "config.toml"
+        config_path.write_text("""
+[repositories."owner/target"]
+allow_users = ["maintainer"]
+""", encoding="utf-8")
+        github = agentbot.GitHub(agentbot.load_config(config_path))
+        github.request = Mock(side_effect=[({"login": "Maintainer"}, ""), ([], "")])
+        with patch.dict("os.environ", {"GH_TOKEN": "wrong_token", "GITHUB_TOKEN": "also_wrong"}):
+            with patch("agentbot.subprocess.run", return_value=Mock(returncode=0, stdout="saved_login\n")) as run:
+                self.assertEqual(github.login(self.repo), "maintainer")
+                github.send(self.repo, "/repos/owner/target/pulls")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["gh", "auth", "token", "--hostname", "github.com"])
+        self.assertNotIn("GH_TOKEN", run.call_args.kwargs["env"])
+        self.assertNotIn("GITHUB_TOKEN", run.call_args.kwargs["env"])
+        github.request.assert_called_with("/repos/owner/target/pulls", "saved_login", "GET", None)
+
 
 if __name__ == "__main__":
     unittest.main()

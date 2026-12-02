@@ -28,6 +28,8 @@ OVERLAP = timedelta(minutes=5)
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 REPLY_MARKER = "<!-- agentbot:"
+TOKEN_VALUE = re.compile(r"[A-Za-z0-9_-]+")
+GH_TOKEN_TTL_SECONDS = 60
 
 
 def now():
@@ -41,7 +43,10 @@ def timestamp(value):
 def load_config(path):
     with path.open("rb") as file:
         config = tomllib.load(file)
-    default_token = config.get("github", {}).get("token_file")
+    github = config.setdefault("github", {})
+    if not isinstance(github.get("gh_path", "gh"), str) or not github.get("gh_path", "gh").strip():
+        raise ValueError("github.gh_path must be the GitHub CLI executable path")
+    default_token = github.get("token_file")
     settings = config.get("worker", {})
     mention = settings.get("mention", "@agentbot")
     if not re.fullmatch(r"@[A-Za-z0-9_-]+", mention):
@@ -58,11 +63,13 @@ def load_config(path):
         if any(not isinstance(user, str) or not user.strip() for user in users):
             raise ValueError(f"Invalid GitHub login in allow_users for {repo}")
         token_file = settings.get("token_file", default_token)
-        if not isinstance(token_file, str) or not token_file.strip():
-            raise ValueError(f"Set github.token_file or a repository token_file for {repo}")
-        settings["token_file"] = path.parent / Path(token_file).expanduser()
-        if not settings["token_file"].is_file():
-            raise ValueError(f"The personal access token file for {repo} does not exist")
+        if token_file is not None:
+            if not isinstance(token_file, str) or not token_file.strip():
+                raise ValueError(f"Set token_file to a file path for {repo}")
+            token_file = path.parent / Path(token_file).expanduser()
+            if not token_file.is_file():
+                raise ValueError(f"The personal access token file for {repo} does not exist")
+        settings["token_file"] = token_file
         for name, profile in settings.get("profiles", {}).items():
             command = profile["command"]
             limit = profile.get("timeout_seconds", 900)
@@ -79,6 +86,7 @@ class GitHub:
     def __init__(self, config):
         self.config = config
         self.identities = {}
+        self.cli_credential = None
 
     @staticmethod
     def request(path, token, method="GET", data=None):
@@ -97,9 +105,35 @@ class GitHub:
 
     def token(self, repo):
         token_file = self.config["repositories"][repo]["token_file"]
+        if token_file is None:
+            return self.cli_token()
         token = token_file.read_text(encoding="utf-8-sig").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        if not TOKEN_VALUE.fullmatch(token):
             raise ValueError(f"Expected one personal access token in the token file for {repo}")
+        return token
+
+    def cli_token(self):
+        gh = self.config["github"].get("gh_path", "gh")
+        saved = self.cli_credential
+        if saved and saved[0] == gh and time.monotonic() < saved[1]:
+            return saved[2]
+        env = os.environ.copy()
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            env.pop(name, None)
+        env["GH_PROMPT_DISABLED"] = "1"
+        try:
+            process = subprocess.run(
+                [gh, "auth", "token", "--hostname", "github.com"],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                encoding="utf-8", errors="replace", timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError("Could not read GitHub CLI credentials. Check gh auth status.") from None
+        token = process.stdout.strip()
+        if process.returncode or not TOKEN_VALUE.fullmatch(token):
+            raise ValueError("GitHub CLI has no usable login for github.com. Run gh auth login.")
+        self.cli_credential = (gh, time.monotonic() + GH_TOKEN_TTL_SECONDS, token)
         return token
 
     def login(self, repo):
@@ -114,7 +148,12 @@ class GitHub:
         return login
 
     def send(self, repo, path, method="GET", data=None):
-        return self.request(path, self.token(repo), method, data)
+        try:
+            return self.request(path, self.token(repo), method, data)
+        except HTTPError as error:
+            if error.code == 401 and self.config["repositories"][repo]["token_file"] is None:
+                self.cli_credential = None
+            raise
 
     def pages(self, repo, path, **query):
         path += "?" + urlencode({"per_page": 100, **query})
@@ -336,7 +375,7 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--state", type=Path)
     parser.add_argument("--log", type=Path, help="Write to a rotating log file")
-    parser.add_argument("--check", action="store_true", help="Check the personal token and repository read access")
+    parser.add_argument("--check", action="store_true", help="Check GitHub authentication and repository read access")
     args = parser.parse_args()
     if args.log:
         handler = RotatingFileHandler(args.log, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
@@ -371,6 +410,7 @@ def main():
                 modified = args.config.stat().st_mtime_ns
                 if modified != config_mtime:
                     updated = load_config(args.config)
+                    config["github"] = updated["github"]
                     config["repositories"] = updated["repositories"]
                     config_mtime = modified
                     next_poll = 0
@@ -382,7 +422,7 @@ def main():
                     try:
                         poll_repo(github, args.state, repo, repo_config, mention)
                         if repo not in watching:
-                            LOG.info("Watching PRs in %s", repo)
+                            LOG.info("Watching PRs in %s as %s", repo, github.login(repo))
                             watching.add(repo)
                     except (OSError, ValueError, KeyError) as error:
                         LOG.warning("Polling %s: %s", repo, error)

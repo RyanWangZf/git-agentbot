@@ -1,12 +1,12 @@
 # Git Agentbot
 
-Run Agentbot on a Windows or macOS machine and connect it to one or more GitHub repositories. You can send PR requests from any device. Replies appear under the GitHub account that owns the personal access token. Each repository has its own allowed users and job profiles.
+Run Agentbot on a Windows or macOS machine and connect it to one or more GitHub repositories. You can send PR requests from any device. Replies appear under the GitHub account the worker uses. Each repository has its own allowed users and job profiles.
 
-## Prepare a GitHub personal access token
+## Prepare the deployment machine
 
-Create a fine-grained personal access token. For UltraMAS, set **Resource owner** to `RyanWangZf`, select **Only select repositories → UltraMAS**, and set **Repository permissions → Pull requests** to **Read and write**. Choose an expiration date. The installers accept the token through a hidden prompt or a private local file. [Creating a fine-grained token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token)
+Install Python 3.11 or newer and GitHub CLI. Agentbot uses the active GitHub CLI login for the OS user running the worker. Run `gh auth status` on that machine to check the account. Use `gh auth login` if the user has no saved login. Give that account permission to read and comment on the target repository's pull requests. The worker reads the saved credential at runtime. [GitHub CLI login](https://cli.github.com/manual/gh_auth_login)
 
-Clone this repository on the machine running the worker. Use Python 3.11 or newer.
+Clone this repository on the deployment machine.
 
 ```bash
 git clone https://github.com/RyanWangZf/git-agentbot.git
@@ -21,7 +21,7 @@ Run from Windows PowerShell or PowerShell 7.
 .\deploy.ps1 -Repository RyanWangZf/UltraMAS -AllowedUser RyanWangZf
 ```
 
-The `GitAgentbot` scheduled task starts immediately and at sign-in for the current Windows user. The installer restricts access to the settings and token under `%LOCALAPPDATA%\GitAgentbot`. Pass `-TokenFile C:\path\to\github-token` to use a local token file, `-Mention @mybot` to choose a prefix, or `-Check` to run credential and repository read checks only.
+The `GitAgentbot` scheduled task starts immediately and at sign-in for the current Windows user. The installer keeps settings and state under `%LOCALAPPDATA%\GitAgentbot`. Pass `-Mention @mybot` to choose a prefix, or `-Check` to run credential and repository read checks only.
 
 ```powershell
 Get-Content "$env:LOCALAPPDATA\GitAgentbot\agentbot.log" -Wait
@@ -35,7 +35,7 @@ Run from a logged-in macOS desktop session.
 bash deploy-macos.sh RyanWangZf/UltraMAS RyanWangZf
 ```
 
-The installer loads the `io.github.git-agentbot` LaunchAgent immediately and at login. Agentbot stores its settings, token and state in `~/Library/Application Support/GitAgentbot`. Set `AGENTBOT_TOKEN_FILE` to the path of a local token file, or set `AGENTBOT_MENTION=@mybot` to choose a prefix.
+The installer loads the `io.github.git-agentbot` LaunchAgent immediately and at login. Agentbot stores its settings and state in `~/Library/Application Support/GitAgentbot`. Set `AGENTBOT_MENTION=@mybot` to choose a prefix.
 
 ```bash
 tail -f "$HOME/Library/Application Support/GitAgentbot/agentbot.log"
@@ -43,19 +43,22 @@ tail -f "$HOME/Library/Application Support/GitAgentbot/agentbot.log"
 
 ## Test from another machine
 
-Keep the deployment machine awake and its OS user signed in. Wait for `Watching PRs in RyanWangZf/UltraMAS` in the worker log. From another machine, create a PR with `@agentbot ping` on its own line or post it as a fresh PR comment using an allowed GitHub account. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account that owns the token can also send requests.
+Keep the deployment machine awake and its OS user signed in. Wait for `Watching PRs in RyanWangZf/UltraMAS` in the worker log. From another machine, create a PR with `@agentbot ping` on its own line or post it as a fresh PR comment using an allowed GitHub account. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account used by the worker can also send requests.
 
 ## Connect another repository
 
-Ensure your token covers the new repository and add a section to `config.toml`. The worker reloads repository settings while it runs.
+Check that the saved GitHub CLI account can read and comment on the new repository and add a section to `config.toml`. The worker reloads repository settings while it runs.
 
 ```toml
 [repositories."another-owner/another-repo"]
 allow_users = ["maintainer-login"]
-token_file = "another-owner-token"
 ```
 
-Omit the repository's `token_file` to use the default PAT. Relative paths start in the folder containing the TOML file. Fine-grained PATs apply to one resource owner. GitHub also limits fine-grained PAT contributions to repositories where you are an outside collaborator. Check the target organization's token policy when onboarding one of these repositories. [Fine-grained token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations)
+## Use a personal access token file
+
+To use a separately scoped token, pass `-TokenFile C:\path\to\github-token` on Windows or set `AGENTBOT_TOKEN_FILE` on macOS. For one repository, set its `token_file` in `config.toml`. Relative token paths start in the folder containing the TOML file.
+
+For UltraMAS, a fine-grained token can be scoped to `RyanWangZf/UltraMAS` with **Pull requests: Read and write**. GitHub limits fine-grained token contributions on repositories where you are an outside collaborator. [Fine-grained token limitations](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations)
 
 ## Configure work
 
@@ -78,7 +81,7 @@ timeout_seconds = 600
 
 The launcher is a host-owned executable. It reads one JSON object from stdin with `key` (request ID), `repo`, `pr`, `sha`, `source`, `profile` and `request` (question text or an empty string). It returns final Markdown on stdout and a success or failure exit status. Stderr goes to the service logs. Use `key` as an idempotency key when submitting jobs to a scheduler. Use `sha` to select the revision and include the actual validated revision and any job or artifact link in the final report.
 
-For UltraMAS, the CPU launcher can delegate to a job that runs `python -m ultramas --benchmark kernel_builder verify --profile mac-test --candidate baselines/vanilla`. A GPU or training launcher can submit to your existing executor and wait for its final result. An `ask` launcher can delegate to `codex exec` in a read-only sandbox with repository context. Use host-owned launchers as adapters to isolated runners for PR code and model sessions, and keep the PAT on the worker host. [UltraMAS CPU entry point](https://github.com/RyanWangZf/UltraMAS#installation) · [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+For UltraMAS, the CPU launcher can delegate to a job that runs `python -m ultramas --benchmark kernel_builder verify --profile mac-test --candidate baselines/vanilla`. A GPU or training launcher can submit to your existing executor and wait for its final result. An `ask` launcher can delegate to `codex exec` in a read-only sandbox with repository context. Use host-owned launchers as adapters to isolated runners for PR code and model sessions, and keep GitHub credentials on the worker host. [UltraMAS CPU entry point](https://github.com/RyanWangZf/UltraMAS#installation) · [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 ## Operation
 

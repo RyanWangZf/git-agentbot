@@ -32,6 +32,15 @@ $logPath = Join-Path $installDir 'agentbot.log'
 $taskName = 'GitAgentbot'
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent()
 
+$gh = $null
+if (-not $TokenFile) {
+    $ghCommand = Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $ghCommand) {
+        throw 'Install GitHub CLI and run gh auth login as this Windows user, or pass -TokenFile.'
+    }
+    $gh = $ghCommand.Source
+}
+
 $pythonLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
 $probe = 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)'
 if ($pythonLauncher) {
@@ -45,9 +54,14 @@ if ($LASTEXITCODE -ne 0 -or -not $python) {
 }
 
 function Write-AgentbotConfig([string] $Path, [string] $CredentialFile) {
+    $authSetting = if ($CredentialFile) {
+        'token_file = ' + (ConvertTo-Json -InputObject $CredentialFile -Compress)
+    } else {
+        'gh_path = ' + (ConvertTo-Json -InputObject $gh -Compress)
+    }
     $config = @"
 [github]
-token_file = $(ConvertTo-Json -InputObject $CredentialFile -Compress)
+$authSetting
 
 [worker]
 mention = "$Mention"
@@ -75,8 +89,8 @@ if (-not $Check -and -not (Test-Path -LiteralPath $pythonw -PathType Leaf)) {
     throw 'pythonw.exe is required to run Agentbot as a hidden scheduled task.'
 }
 
-New-Item -Path $installDir -ItemType Directory -Force | Out-Null
-$acl = Get-Acl -LiteralPath $installDir
+$directory = New-Item -Path $installDir -ItemType Directory -Force
+$acl = [Security.AccessControl.DirectorySecurity]::new()
 $acl.SetAccessRuleProtection($true, $false)
 $systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 foreach ($sid in @($owner.User, $systemSid)) {
@@ -85,33 +99,34 @@ foreach ($sid in @($owner.User, $systemSid)) {
     )
     $acl.SetAccessRule($rule)
 }
-Set-Acl -LiteralPath $installDir -AclObject $acl
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $directory.SetAccessControl($acl)
+} else {
+    [IO.FileSystemAclExtensions]::SetAccessControl($directory, $acl)
+}
 
 $stagingId = [Guid]::NewGuid().ToString('N')
 $tempConfig = Join-Path $installDir "config-$stagingId.toml"
 $tempToken = Join-Path $installDir "github-$stagingId-token"
 try {
+    $checkToken = $null
     if ($TokenFile) {
         $resolvedToken = (Resolve-Path -LiteralPath $TokenFile).ProviderPath
         Copy-Item -LiteralPath $resolvedToken -Destination $tempToken
-    } else {
-        $secret = Read-Host 'GitHub personal access token' -AsSecureString
-        $buffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
-        try {
-            [IO.File]::WriteAllText($tempToken, [Runtime.InteropServices.Marshal]::PtrToStringBSTR($buffer))
-        } finally {
-            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($buffer)
-            $secret.Dispose()
-        }
+        $checkToken = $tempToken
     }
-    Write-AgentbotConfig $tempConfig $tempToken
+    Write-AgentbotConfig $tempConfig $checkToken
     Test-AgentbotConfig $tempConfig
     if ($Check) {
         return
     }
     Copy-Item -LiteralPath $source -Destination $appPath -Force
-    Copy-Item -LiteralPath $tempToken -Destination $tokenPath -Force
-    Write-AgentbotConfig $configPath 'github-token'
+    $installedToken = $null
+    if ($TokenFile) {
+        Copy-Item -LiteralPath $tempToken -Destination $tokenPath -Force
+        $installedToken = 'github-token'
+    }
+    Write-AgentbotConfig $configPath $installedToken
 } finally {
     foreach ($path in @($tempConfig, $tempToken)) {
         if (Test-Path -LiteralPath $path) {

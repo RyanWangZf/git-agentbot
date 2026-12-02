@@ -1,11 +1,13 @@
 [github]
-token_file = "github-token"
+# Reuse the active GitHub CLI login by default.
+# gh_path = "/opt/homebrew/bin/gh"
+# token_file = "github-token"  # Optional PAT file instead of gh.
 
 [worker]
 mention = "@agentbot"
 poll_seconds = 60
 
-# Add one section per repository. Each repository must be covered by its token.
+# Add one section per repository. The authenticated account needs access.
 [repositories."RyanWangZf/UltraMAS"]
 allow_users = ["RyanWangZf"]
 
