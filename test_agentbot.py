@@ -327,6 +327,27 @@ class AgentbotTests(unittest.TestCase):
         self.assertEqual(result, "Smoke test completed.")
         chat.assert_called_once_with(job, request)
 
+    def test_linux_sandbox_permission_denial_stops_before_checkout(self):
+        job = {"key": "request-1", "deadline_at": agentbot.time.time() + 60, "checkpoint": None}
+
+        def denied(command, data, timeout, output, **options):
+            self.assertEqual(command[:3], ["fake-bwrap", "--unshare-user", "--unshare-net"])
+            output.write(b"bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted")
+            return 1
+
+        with patch("agentbot.sys.platform", "linux"), \
+             patch("agentbot.shutil.which", side_effect=lambda name: "fake-" + name), \
+             patch("agentbot.prepare_checkout") as checkout, \
+             patch("agentbot.run_process", side_effect=denied), \
+             self.assertLogs("agentbot", level="WARNING") as logs:
+            result = agentbot.run_codex(
+                job, "run a smoke test", github=Mock(), state_dir=self.state.parent, progress=Mock(),
+            )
+        checkout.assert_not_called()
+        self.assertIn("denied Bubblewrap permissions", result)
+        self.assertIn("Failed RTM_NEWADDR", logs.output[0])
+        self.assertNotIn("Failed RTM_NEWADDR", result)
+
     def test_codex_sees_a_workspace_and_prompt_without_the_fetch_credential(self):
         self.github.items[(self.repo, "/pulls")] = [event(1, body="@agentbot run a smoke test")]
         self.poll()
@@ -347,7 +368,8 @@ class AgentbotTests(unittest.TestCase):
                 answer.write_text(json.dumps(body), encoding="utf-8")
             return 0
 
-        with patch("agentbot.shutil.which", side_effect=lambda name: "fake-" + name):
+        with patch("agentbot.shutil.which", side_effect=lambda name: "fake-" + name), \
+             patch("agentbot.linux_sandbox_permission_denied", return_value=False):
             with patch("agentbot.run_process", side_effect=run) as runner:
                 waiting = agentbot.run_codex(
                     job, job["command"], github=github, state_dir=self.state.parent, progress=progress,

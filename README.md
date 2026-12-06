@@ -56,6 +56,16 @@ journalctl --user -u git-agentbot.service -f
 
 The installer enables and starts `git-agentbot.service`. Settings and state live under `~/.local/share/git-agentbot` by default. The installer also honors `XDG_DATA_HOME` and `XDG_CONFIG_HOME`. To keep the user service running after logout or start it before login, enable lingering for the deployment user with `loginctl enable-linger "$USER"`. The service needs access to that user's saved credentials when it runs. [systemd lingering](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)
 
+### Check the Linux Codex sandbox
+
+Run this check as the same user that runs Agentbot, without `sudo`. It tests whether Bubblewrap can set up the namespaces needed for a sandboxed shell command.
+
+```bash
+bwrap --unshare-user --unshare-net --ro-bind / / -- /usr/bin/true
+```
+
+On Ubuntu 24.04, an `Operation not permitted` error at namespace setup can come from AppArmor. A host administrator can install the distribution's `bubblewrap` and `apparmor-profiles` packages and load the packaged `bwrap-userns-restrict` AppArmor profile. The Codex sandbox and AppArmor's system-wide namespace restriction can both stay enabled. Run the check again as the deployment user after loading the profile. [Codex Linux sandbox](https://learn.chatgpt.com/docs/sandboxing) · [Ubuntu profile setup example](https://learn.chatgpt.com/blog/building-security-review-into-your-sdlc-with-codex-security)
+
 ## Test from another machine
 
 Keep the deployment machine awake. Keep the OS user signed in on Windows and macOS. Wait for `Watching PRs and issue comments in OWNER/REPO` in the worker log. From another machine, post `@agentbot ping` as a new comment on an issue or a PR using an allowed GitHub account. A new PR can also include the command on its own line in the description. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account used by the worker can also send requests.

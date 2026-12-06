@@ -11,6 +11,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -355,6 +356,30 @@ def remaining_seconds(deadline, limit=None):
     return remaining if limit is None else min(remaining, limit)
 
 
+def linux_sandbox_permission_denied(job, env, deadline):
+    if sys.platform != "linux":
+        return False
+    bwrap, true = shutil.which("bwrap"), shutil.which("true")
+    if not bwrap or not true:
+        return False  # Codex can use its bundled helper when bwrap is absent.
+    with tempfile.TemporaryFile() as output:
+        try:
+            status = run_process(
+                [bwrap, "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "--", true],
+                None, remaining_seconds(deadline, 5), output, stderr=subprocess.STDOUT, env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False  # Let Codex handle inconclusive probes.
+        output.seek(0)
+        detail = output.read(4000).lower()
+        if status and any(error in detail for error in (
+            b"operation not permitted", b"permission denied", b"no permissions to create",
+        )):
+            log_process_failure(job, "Codex Linux sandbox permission check failed", output)
+            return True
+    return False
+
+
 def prepare_checkout(job, checkout, git, env, github, deadline):
     checkout.mkdir()
     git_env = {
@@ -428,6 +453,12 @@ def run_codex(job, request, *, github, state_dir, progress):
     checkout = job_dir / "repo"
     try:
         env = {name: value for name, value in os.environ.items() if name not in GITHUB_TOKEN_ENV}
+        if linux_sandbox_permission_denied(job, env, deadline):
+            return (
+                "**Blocked.** The worker host denied Bubblewrap permissions needed by the Codex Linux sandbox. "
+                "Have the worker administrator check the host's user namespace and AppArmor policy. "
+                "See the worker's local log for details."
+            )
         if checkpoint:
             if not (checkout / ".git").is_dir():
                 return "**Blocked.** The saved checkout for this request is missing."
