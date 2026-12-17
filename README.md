@@ -56,6 +56,40 @@ journalctl --user -u git-agentbot.service -f
 
 The installer enables and starts `git-agentbot.service`. Settings and state live under `~/.local/share/git-agentbot` by default. The installer also honors `XDG_DATA_HOME` and `XDG_CONFIG_HOME`. To keep the user service running after logout or start it before login, enable lingering for the deployment user with `loginctl enable-linger "$USER"`. The service needs access to that user's saved credentials when it runs. [systemd lingering](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)
 
+## Optional: keep Codex Remote Control online (Linux/macOS)
+
+The watchdog is independent of the Agentbot worker. Use it on a host running Codex Remote Control, with Python 3.11+, an authenticated Codex CLI that supports `remote-control start --json` and `app-server daemon restart`, and a working cron service. Run as the same OS user and `CODEX_HOME` as the remote daemon.
+
+From this checkout:
+
+```bash
+bash codex-watchdog.sh
+bash codex-watchdog.sh --cron-line
+```
+
+The first command checks the connection immediately (and starts the daemon if absent). The second prints a crontab entry with the current executable, interpreter, PATH and profile resolved at setup time. Copy the printed line into `crontab -e` on **each** host. Remove any previous watchdog entry for the same profile to avoid duplicate scheduling. Use `crontab -l` to confirm. Cron runs independently of SSH login and resumes after reboot if the OS cron service starts. macOS must remain awake and able to run the cron job. No root access or Agentbot/GitHub credentials are needed.
+
+By default, state and rotating logs are stored under `${XDG_STATE_HOME:-$HOME/.local/state}/git-agentbot/codex-watchdog/<hostname>/<profile-hash>/`. Inspect them with:
+
+```bash
+find "${XDG_STATE_HOME:-$HOME/.local/state}/git-agentbot/codex-watchdog" -name watchdog.log -print
+```
+
+The same checkout can be shared across hosts; the watchdog isolates state by hostname and canonical Codex home, and uses an advisory lock so overlapping invocations for that host/profile skip. Use a state filesystem that supports POSIX advisory locks. This does **not** isolate Codex's own daemon state: do not run competing daemons with a shared `CODEX_HOME`; use a machine-specific Codex profile if needed.
+
+To customize, pass options to both the manual check and the crontab generator:
+
+```bash
+bash codex-watchdog.sh --state-dir "$PWD/watchdog" --failures 3 --cooldown 600 --cron-line
+bash codex-watchdog.sh --help
+```
+
+The script prefers the managed Codex binary in the selected profile, then the CLI on PATH. Override with `--codex` or `--codex-home` if needed. Regenerate the cron line after moving the checkout or changing its execution environment.
+
+Every check uses the actual Remote Control status, not process existence. Three consecutive failed checks trigger a managed daemon restart (90-second check timeout, 360-second restart timeout, ten-minute restart cooldown by default). The next check verifies recovery. Logs rotate at 1 MiB with three backups; raw CLI output is not logged. No session directories are deleted and no blanket kill is performed.
+
+**Limitations:** restarting the daemon may interrupt active Codex work. Disable the cron entry before intentionally stopping the daemon or maintaining it. The watchdog cannot repair revoked credentials, a down host, a permanently broken daemon lifecycle, missing network access, or a green connection with broken model/API requests. If a model list is stuck despite healthy logs, connect with `codex --remote unix://` and investigate the API/authentication rather than repeatedly restarting. To stop monitoring, remove its line from `crontab -e` (this does not stop the daemon).
+
 ## Test from another machine
 
 Keep the deployment machine awake. Keep the OS user signed in on Windows and macOS. Wait for `Watching PRs and issue comments in OWNER/REPO` in the worker log. From another machine, post `@agentbot ping` as a new comment on an issue or a PR using an allowed GitHub account. A new PR can also include the command on its own line in the description. Agentbot detects it on the next poll, posts `Queued.`, and updates the same reply to `Pong.`. The account used by the worker can also send requests.
